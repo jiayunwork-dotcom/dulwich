@@ -1505,13 +1505,17 @@ class Repo(BaseRepo):
         target_path,
         *,
         mkdir=True,
-        bare=False,
+        bare: Optional[bool] = None,
         origin=b"origin",
         checkout=None,
         branch=None,
         progress=None,
         depth=None,
         symlinks=None,
+        redact_blob_ids=None,
+        redact_refs=None,
+        sensitive_blob_ids=None,
+        redact_blobs=None,
     ) -> "Repo":
         """Clone this repository.
 
@@ -1529,6 +1533,36 @@ class Repo(BaseRepo):
           symlinks: Symlinks setting (default to autodetect)
         Returns: Created repository as `Repo`
         """
+        blob_ids = []
+        for value in (redact_blob_ids, sensitive_blob_ids, redact_blobs):
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple, set)):
+                blob_ids.extend(value)
+            else:
+                blob_ids.append(value)
+
+        if bare is None:
+            # Redaction exports are bare by default; ordinary clones are not.
+            bare = bool(blob_ids)
+
+        if blob_ids:
+            from .redact import redact_history
+
+            refs = redact_refs
+            if refs is None and branch is not None:
+                refs = [branch]
+            return redact_history(
+                self,
+                refs,
+                blob_ids,
+                target_path,
+                bare=bare,
+                checkout=checkout,
+                origin=origin.decode() if isinstance(origin, bytes) else origin,
+                exist_ok=not mkdir,
+            )
+
         encoded_path = os.fsencode(self.path)
 
         if mkdir:

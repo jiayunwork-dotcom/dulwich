@@ -1,0 +1,43 @@
+"""Compatibility spelling for :mod:`dulwich.redact`."""
+
+from .redact import (
+    HistoryRedactionError,
+    HistoryRedactor,
+    RedactionReport,
+    export_filtered_history,
+    export_redacted_history,
+    export_sanitized_history,
+    filter_history,
+    normalize_blob_id,
+    purge_blob_from_history,
+    purge_blob_history,
+    reachable_object_ids,
+    redact_history,
+    redact_repository,
+    redacted_clone,
+    remove_blob_from_history,
+    rewrite_history,
+    sanitize_history,
+    strip_blob_from_history,
+)
+
+__all__ = [
+    "HistoryRedactionError",
+    "HistoryRedactor",
+    "RedactionReport",
+    "export_filtered_history",
+    "export_redacted_history",
+    "export_sanitized_history",
+    "filter_history",
+    "normalize_blob_id",
+    "purge_blob_from_history",
+    "purge_blob_history",
+    "reachable_object_ids",
+    "redact_history",
+    "redact_repository",
+    "redacted_clone",
+    "remove_blob_from_history",
+    "rewrite_history",
+    "sanitize_history",
+    "strip_blob_from_history",
+]

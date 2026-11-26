@@ -263,6 +263,13 @@ class cmd_clone(Command):
             dest="bare",
             help="Whether to create a bare repository.",
             action="store_true",
+            default=None,
+        )
+        parser.add_option(
+            "--no-bare",
+            dest="bare",
+            help="Create a worktree clone even in redaction mode.",
+            action="store_false",
         )
         parser.add_option(
             "--depth", dest="depth", type=int, help="Depth at which to fetch"
@@ -290,6 +297,58 @@ class cmd_clone(Command):
         parser.add_option(
             "--protocol", dest="protocol", type=int, help="Git protocol version to use"
         )
+        parser.add_option(
+            "--redact",
+            "--redact-blob",
+            "--redact-blob-id",
+            "--redact-blob-ids",
+            "--redact-object",
+            "--sensitive-blob",
+            "--sensitive-blobs",
+            "--sensitive-blob-id",
+            "--sensitive-blob-ids",
+            "--strip-blob",
+            "--strip-blobs",
+            "--remove-blob",
+            "--remove-blobs",
+            "--remove-blob-id",
+            "--remove-blob-ids",
+            "--purge-blob",
+            "--sanitize-blob",
+            "--filter-blob",
+            "--filter-blob-id",
+            "--blob-id",
+            "--blob-ids",
+            dest="redact_blob_ids",
+            action="append",
+            default=[],
+            help="Blob ID to remove from all rewritten trees (repeatable).",
+        )
+        parser.add_option(
+            "--redact-blobs",
+            dest="redact_blob_lists",
+            action="append",
+            default=[],
+            help="Comma-separated blob IDs to remove.",
+        )
+        parser.add_option(
+            "--redact-ref",
+            "--redact-refs",
+            "--include-ref",
+            "--include-refs",
+            "--ref",
+            "--refs",
+            dest="redact_refs",
+            action="append",
+            default=[],
+            help="Branch or tag to deliver and rewrite (repeatable).",
+        )
+        parser.add_option(
+            "--all-refs",
+            dest="redact_all_refs",
+            action="store_true",
+            help="Deliver all local branches and tags when redacting.",
+        )
         options, args = parser.parse_args(args)
 
         if args == []:
@@ -302,6 +361,20 @@ class cmd_clone(Command):
         else:
             target = None
 
+        redact_blob_ids = []
+        for value in list(options.redact_blob_ids) + list(options.redact_blob_lists):
+            redact_blob_ids.extend(
+                part.strip() for part in value.split(",") if part.strip()
+            )
+        redact_refs = list(options.redact_refs)
+        if options.redact_all_refs:
+            redact_refs = []
+        elif not redact_refs and options.branch:
+            redact_refs = [options.branch]
+        elif not redact_refs and redact_blob_ids:
+            # The export helper interprets None as all local heads/tags.
+            redact_refs = None
+
         try:
             porcelain.clone(
                 source,
@@ -312,9 +385,132 @@ class cmd_clone(Command):
                 refspec=options.refspec,
                 filter_spec=options.filter_spec,
                 protocol_version=options.protocol,
+                redact_blob_ids=redact_blob_ids or None,
+                redact_refs=redact_refs,
             )
         except GitProtocolError as e:
             print(f"{e}")
+        except (OSError, ValueError) as e:
+            sys.stderr.write(f"dulwich clone: {e}\n")
+            return 1
+
+
+class cmd_redact(Command):
+    """Export a bare repository with selected blob IDs removed."""
+
+    def run(self, args) -> Optional[int]:
+        parser = optparse.OptionParser(
+            usage=(
+                "dulwich redact [--blob SHA ...] [--ref REF ...] "
+                "SOURCE OUTPUT\n"
+                "       dulwich redact SOURCE REF BLOB_ID OUTPUT"
+            )
+        )
+        parser.add_option(
+            "--blob",
+            "--blob-id",
+            "--blob-ids",
+            "--redact-blob",
+            "--redact-blob-id",
+            "--sensitive-blob",
+            "--sensitive-blob-id",
+            "--strip-blob",
+            dest="blob_ids",
+            action="append",
+            default=[],
+            help="Sensitive blob ID to remove (repeatable).",
+        )
+        parser.add_option(
+            "--ref",
+            "--include-ref",
+            dest="refs",
+            action="append",
+            default=[],
+            help="Branch or tag to deliver (repeatable; default: all local refs).",
+        )
+        parser.add_option("--source", "--repo", dest="source", help="Source repository.")
+        parser.add_option(
+            "--output", "--output-dir", "--out", dest="output", help="Output repository path."
+        )
+        parser.add_option(
+            "--no-bare",
+            dest="bare",
+            action="store_false",
+            default=True,
+            help="Create a non-bare repository and check out HEAD.",
+        )
+        parser.add_option(
+            "--no-verify",
+            dest="verify",
+            action="store_false",
+            default=True,
+            help="Skip the final exact-object-closure verification.",
+        )
+        options, positional = parser.parse_args(args)
+
+        blob_ids = list(options.blob_ids)
+        refs = list(options.refs)
+        source = options.source
+        output = options.output
+        positional = list(positional)
+
+        if source is not None and output is not None:
+            if positional:
+                parser.error("unexpected positional arguments with --source/--output")
+        elif source is None and output is not None and len(positional) == 1:
+            source = positional[0]
+        elif source is not None and output is None and len(positional) == 1:
+            output = positional[0]
+        elif len(positional) == 2:
+            source = source or positional[0]
+            output = output or positional[1]
+        elif len(positional) == 3:
+            source = source or positional[0]
+            if blob_ids and not refs:
+                # SOURCE REF OUTPUT, with blob id(s) supplied by option.
+                refs.append(positional[1])
+                output = output or positional[2]
+            else:
+                # SOURCE BLOB_ID OUTPUT; all local refs are delivered unless
+                # --ref was supplied.
+                blob_ids.append(positional[1])
+                output = output or positional[2]
+        elif len(positional) == 4 and not blob_ids and not refs:
+            # Description order: repository, ref, blob id, output directory.
+            source = source or positional[0]
+            refs.append(positional[1])
+            blob_ids.append(positional[2])
+            output = output or positional[3]
+        else:
+            parser.error(
+                "expected SOURCE and OUTPUT, SOURCE BLOB_ID OUTPUT, "
+                "or SOURCE REF BLOB_ID OUTPUT"
+            )
+
+        if not source or not output:
+            parser.error("SOURCE and OUTPUT are required")
+        blob_ids = [
+            part.strip()
+            for value in blob_ids
+            for part in value.split(",")
+            if part.strip()
+        ]
+        if not blob_ids:
+            parser.error("at least one --blob/--blob-id is required")
+
+        try:
+            porcelain.redact_history(
+                source,
+                refs or None,
+                blob_ids,
+                output,
+                bare=options.bare,
+                verify=options.verify,
+            )
+        except (OSError, ValueError) as e:
+            sys.stderr.write(f"dulwich redact: {e}\n")
+            return 1
+        return None
 
 
 class cmd_commit(Command):
@@ -826,6 +1022,12 @@ commands = {
     "pack-refs": cmd_pack_refs,
     "pull": cmd_pull,
     "push": cmd_push,
+    "redact": cmd_redact,
+    "redact-history": cmd_redact,
+    "export-redacted-history": cmd_redact,
+    "filter-history": cmd_redact,
+    "filter-branch": cmd_redact,
+    "strip-blobs": cmd_redact,
     "receive-pack": cmd_receive_pack,
     "remote": cmd_remote,
     "repack": cmd_repack,

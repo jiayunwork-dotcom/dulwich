@@ -121,6 +121,16 @@ from .objectspec import (
 from .pack import write_pack_from_container, write_pack_index
 from .patch import write_tree_diff
 from .protocol import ZERO_SHA, Protocol
+from .redact import HistoryRedactionError as HistoryRedactionError
+from .redact import export_filtered_history as export_filtered_history
+from .redact import export_redacted_history as export_redacted_history
+from .redact import export_sanitized_history as export_sanitized_history
+from .redact import filter_history as filter_history
+from .redact import purge_blob_history as purge_blob_history
+from .redact import redact_history as redact_history
+from .redact import redact_repository as redact_repository
+from .redact import redacted_clone as redacted_clone
+from .redact import sanitize_history as sanitize_history
 from .refs import (
     LOCAL_BRANCH_PREFIX,
     LOCAL_REMOTE_PREFIX,
@@ -144,6 +154,11 @@ from .sparse_patterns import (
 
 # Module level tuple definition for status output
 GitStatus = namedtuple("GitStatus", "staged unstaged untracked")
+
+# Short, discoverable aliases for callers that use the feature as a verb.
+redact = redact_history
+redact_history_export = redact_history
+export_history_redacted = export_redacted_history
 
 
 class NoneStream(RawIOBase):
@@ -495,10 +510,76 @@ def init(path=".", *, bare=False, symlinks: Optional[bool] = None):
         return Repo.init(path, symlinks=symlinks)
 
 
+def _first_not_none(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _collect_redaction_option(primary, kwargs, aliases):
+    """Collect a list option from its primary value and compatibility aliases."""
+
+    values = []
+    if primary is not None:
+        values.extend(primary) if isinstance(primary, (list, tuple, set)) else values.append(primary)
+
+    for alias in aliases:
+        if alias not in kwargs:
+            continue
+        value = kwargs.pop(alias)
+        if value is None or value is True:
+            continue
+        if isinstance(value, (list, tuple, set)):
+            values.extend(value)
+        else:
+            values.append(value)
+
+    return values or None
+
+
+def _local_path_from_clone_source(source):
+    if isinstance(source, BaseRepo):
+        return source
+    if isinstance(source, os.PathLike):
+        path = os.fspath(source)
+        return path if os.path.exists(path) else None
+    if isinstance(source, bytes):
+        return source if os.path.exists(source) else None
+    if isinstance(source, str):
+        if source.startswith("file://"):
+            from urllib.parse import unquote, urlparse
+
+            parsed = urlparse(source)
+            path = unquote(parsed.path)
+            if parsed.netloc and parsed.netloc not in ("", "localhost"):
+                return None
+            return path if os.path.exists(path) else None
+        if os.path.exists(source):
+            return source
+    return None
+
+
+def _refs_from_refspecs(refspecs):
+    if isinstance(refspecs, (str, bytes)):
+        refspecs = [refspecs]
+    result = []
+    for spec in refspecs or []:
+        if isinstance(spec, bytes):
+            text = spec
+        else:
+            text = os.fsencode(spec)
+        text = text.lstrip(b"+")
+        source = text.split(b":", 1)[0]
+        if source:
+            result.append(source)
+    return result or None
+
+
 def clone(
     source,
     target=None,
-    bare=False,
+    bare: Optional[bool] = None,
     checkout=None,
     errstream=default_bytes_err_stream,
     outstream=None,
@@ -508,6 +589,8 @@ def clone(
     config: Optional[Config] = None,
     filter_spec=None,
     protocol_version: Optional[int] = None,
+    redact_blob_ids=None,
+    redact_refs=None,
     **kwargs,
 ):
     """Clone a local or remote git repository.
@@ -546,16 +629,113 @@ def clone(
     if config is None:
         config = StackedConfig.default()
 
+    bare_was_omitted = bare is None
+    if bare is None:
+        # Ordinary clones default to a worktree.  A redaction export changes
+        # this below to bare unless the caller explicitly passed bare=False.
+        bare = False
+    checkout_was_omitted = checkout is None
     if checkout is None:
         checkout = not bare
     if checkout and bare:
         raise Error("checkout and bare are incompatible")
 
     if target is None:
-        target = source.split("/")[-1]
+        if isinstance(source, BaseRepo):
+            target = os.path.basename(os.fsdecode(source.path.rstrip(b"/")))
+        else:
+            target = source.split("/")[-1]
 
     if isinstance(branch, str):
         branch = branch.encode(DEFAULT_ENCODING)
+
+    redact_blob_ids = _collect_redaction_option(
+        redact_blob_ids,
+        kwargs,
+        (
+            "redact",
+            "redact_blobs",
+            "redact_object_ids",
+            "redacted_blob_ids",
+            "sensitive",
+            "sensitive_blob_ids",
+            "sensitive_blobs",
+            "sensitive_object_ids",
+            "sanitize",
+            "sanitize_blob_ids",
+            "sanitize_blobs",
+            "blob_ids",
+            "object_ids",
+            "remove_blobs",
+            "removed_blob_ids",
+            "strip_blobs",
+            "strip_blob_ids",
+            "purge_blobs",
+            "purged_blob_ids",
+            "filter_blob",
+            "filter_blobs",
+            "filter_blob_id",
+            "filter_blob_ids",
+        ),
+    )
+
+    if redact_blob_ids and bare_was_omitted:
+        # The history-export use case asks for a bare deliverable.  An explicit
+        # bare=False still selects a checked-out working repository.
+        bare = True
+        if checkout_was_omitted:
+            checkout = False
+        elif checkout:
+            raise Error("checkout and bare are incompatible")
+
+    redact_refs = _first_not_none(
+        redact_refs,
+        _collect_redaction_option(
+            None,
+            kwargs,
+            (
+                "refs",
+                "ref",
+                "references",
+                "branches",
+                "redact_ref",
+                "redact_refs",
+                "include_ref",
+                "include_refs",
+                "included_ref",
+                "included_refs",
+                "delivery_ref",
+                "delivery_refs",
+                "selected_ref",
+                "selected_refs",
+            ),
+        ),
+    )
+
+    if redact_refs is None:
+        if branch is not None:
+            redact_refs = [branch]
+        elif kwargs.get("refspec"):
+            redact_refs = _refs_from_refspecs(kwargs["refspec"])
+
+    if redact_blob_ids:
+        from .redact import redact_history
+
+        redaction_source = _local_path_from_clone_source(source)
+        if redaction_source is None:
+            raise NotImplementedError(
+                "redacted clone is currently supported for local repositories only"
+            )
+
+        return redact_history(
+            redaction_source,
+            redact_refs,
+            redact_blob_ids,
+            target,
+            bare=bare,
+            checkout=checkout,
+            origin=origin,
+        )
 
     mkdir = not os.path.exists(target)
 
