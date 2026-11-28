@@ -99,6 +99,7 @@ from .index import (
     _fs_to_tree_path,
     blob_from_path_and_stat,
     build_file_from_blob,
+    check_worktree_paths,
     get_unstaged_changes,
     index_entry_from_stat,
 )
@@ -2183,7 +2184,9 @@ def reset_file(repo, file_path: str, target: bytes = b"HEAD", symlink_fn=None) -
     full_path = os.path.join(os.fsencode(repo.path), tree_path)
     blob = repo.object_store[file_entry[1]]
     mode = file_entry[0]
-    build_file_from_blob(blob, mode, full_path, symlink_fn=symlink_fn)
+    build_file_from_blob(
+        blob, mode, full_path, symlink_fn=symlink_fn, worktree_root=repo.path
+    )
 
 
 def _update_head_during_checkout_branch(repo, target):
@@ -2230,7 +2233,22 @@ def checkout_branch(repo, target: Union[bytes, str], force: bool = False) -> Non
     current_tree = parse_tree(repo, repo.head())
     target_tree = parse_tree(repo, target)
 
+    target_paths = {
+        entry.path for entry in iter_tree_contents(repo.object_store, target_tree.id)
+    }
+    # Paths that disappear from the index during this checkout; the cleanup
+    # pass below removes them from the working tree.
+    removal_paths = [
+        entry.path
+        for entry in iter_tree_contents(repo.object_store, current_tree.id)
+        if entry.path not in target_paths
+    ]
+
     if force:
+        # Refuse before ``reset_index`` publishes a new index or switches
+        # HEAD. ``reset_index`` preflights the paths it materializes; the
+        # removal paths are checked here because they are deleted afterwards.
+        check_worktree_paths(repo.path, removal_paths)
         repo.reset_index(target_tree.id)
         _update_head_during_checkout_branch(repo, target)
     else:
@@ -2259,6 +2277,17 @@ def checkout_branch(repo, target: Union[bytes, str], force: bool = False) -> Non
             except KeyError:
                 changes.pop(index)
 
+        # Preflight every path this checkout will materialize or remove
+        # before HEAD, the index or the working tree is changed. A rejected
+        # path anywhere in the tree therefore leaves all three untouched.
+        changed = set(changes)
+        checked: set[bytes] = set()
+        check_worktree_paths(
+            repo.path,
+            [path for path in target_paths if path not in changed] + removal_paths,
+            checked,
+        )
+
         # Update head.
         checkout_target = _update_head_during_checkout_branch(repo, target)
         if checkout_target is not None:
@@ -2273,7 +2302,13 @@ def checkout_branch(repo, target: Union[bytes, str], force: bool = False) -> Non
             full_path = os.path.join(os.fsencode(repo.path), entry.path)
             blob = repo.object_store[entry.sha]
             ensure_dir_exists(os.path.dirname(full_path))
-            st = build_file_from_blob(blob, entry.mode, full_path)
+            st = build_file_from_blob(
+                blob,
+                entry.mode,
+                full_path,
+                worktree_root=repo.path,
+                checked=checked,
+            )
             repo_index[entry.path] = index_entry_from_stat(st, entry.sha)
 
         repo_index.write()
@@ -2288,14 +2323,19 @@ def checkout_branch(repo, target: Union[bytes, str], force: bool = False) -> Non
         path_change = change[0]
         if path_change[1] is None:
             file_name = path_change[0]
-            full_path = os.path.join(repo.path, file_name.decode())
+            full_path = os.path.join(os.fsencode(repo.path), file_name)
             if os.path.isfile(full_path):
                 os.remove(full_path)
             dir_path = os.path.dirname(full_path)
-            while dir_path != repo.path:
-                is_empty = len(os.listdir(dir_path)) == 0
+            while dir_path != os.fsencode(repo.path):
+                try:
+                    is_empty = len(os.listdir(dir_path)) == 0
+                except FileNotFoundError:
+                    break
                 if is_empty:
                     os.rmdir(dir_path)
+                else:
+                    break
                 dir_path = os.path.dirname(dir_path)
 
 

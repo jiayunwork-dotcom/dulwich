@@ -772,6 +772,130 @@ else:
     symlink = os.symlink
 
 
+class UnsafePathError(Exception):
+    """Raised when restoring a tree entry would write outside the work tree.
+
+    A tree entry must never be materialized through a symbolic link that
+    already occupies one of its parent directories:
+
+    * for an intermediate directory, the entry must be refused outright,
+      rather than creating directories or files through the link. This is
+      true regardless of whether the link points inside the work tree,
+      outside it, or is dangling.
+    * for the final path component, an existing link must be removed and
+      replaced by the tree entry, never followed when reading or writing
+      its target.
+    """
+
+    def __init__(
+        self,
+        path,
+        tree_path: Optional[bytes] = None,
+        reason: str = "symlinked directory",
+    ) -> None:
+        self.path = path
+        self.tree_path = tree_path
+        if tree_path is not None:
+            msg = (
+                f"Refusing to restore {os.fsdecode(tree_path)!r} through "
+                f"{reason} {os.fsdecode(path)!r}"
+            )
+        else:
+            msg = f"Refusing to restore through {reason} {os.fsdecode(path)!r}"
+        super().__init__(msg)
+
+
+def check_worktree_path(
+    root_path: Union[str, bytes],
+    tree_path: bytes,
+    checked: Optional[set[bytes]] = None,
+) -> None:
+    """Ensure *tree_path* may be materialized below *root_path*.
+
+    Every intermediate directory component of the path is checked with
+    ``lstat``. If any of them is a symbolic link -- pointing inside the work
+    tree, outside it, or dangling -- :class:`UnsafePathError` is raised and
+    the offending path is reported. Missing components are safe: they will be
+    created as real directories by the caller.
+
+    The final component is intentionally not checked here; it is safe to
+    replace a link at the end of the path (see
+    :func:`build_file_from_blob`).
+
+    This is the shared predicate used by file materialization, index building
+    and the porcelain reset/checkout entry points.
+
+    Args:
+      root_path: Work tree root.
+      tree_path: Path relative to the work tree, using ``/`` separators.
+      checked: Optional set of directory prefixes already known to be safe.
+        It is updated in place. Reusing it across a batch of paths avoids
+        repeating ``lstat`` for shared parents.
+    """
+    if not isinstance(root_path, bytes):
+        root_path = os.fsencode(root_path)
+    if tree_path.startswith((b"/", os_sep_bytes)):
+        raise UnsafePathError(tree_path, tree_path, reason="absolute path")
+    current = root_path
+    # Only intermediate components are inspected; the terminal component is
+    # replaced rather than traversed.
+    for part in tree_path.split(b"/")[:-1]:
+        if not part:
+            continue
+        if part in (b".", b".."):
+            raise UnsafePathError(current, tree_path, reason="traversing directory")
+        current = os.path.join(current, part)
+        if checked is not None and current in checked:
+            continue
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            # Nothing below a missing directory can exist either, so there is
+            # nothing left that could be followed.
+            if checked is not None:
+                checked.add(current)
+            return
+        except NotADirectoryError:
+            # A non-directory ancestor will make the write fail on its own;
+            # there is no link being followed.
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise UnsafePathError(current, tree_path)
+        if not stat.S_ISDIR(st.st_mode):
+            return
+        if checked is not None:
+            checked.add(current)
+
+
+def check_worktree_paths(
+    root_path: Union[str, bytes],
+    tree_paths: Iterable[bytes],
+    checked: Optional[set[bytes]] = None,
+) -> None:
+    """Preflight a batch of paths before any work tree write happens.
+
+    Raises :class:`UnsafePathError` for the first path that would have to be
+    materialized through a symlinked intermediate directory. Because all
+    paths are checked up front, an unsafe path appearing last in a tree still
+    prevents any earlier file from being written.
+
+    The resolved directories are cached for the duration of the batch, so
+    each distinct parent directory is ``lstat``-ed at most once regardless of
+    how many files live below it. No blob content is read.
+
+    Args:
+      root_path: Work tree root.
+      tree_paths: Paths relative to the work tree.
+      checked: Optional set of already verified directory prefixes. Pass the
+        same set to the subsequent materialization calls to skip re-checking
+        directories that were verified during preflight.
+    """
+    if checked is None:
+        checked = set()
+    for tree_path in tree_paths:
+        check_worktree_path(root_path, tree_path, checked)
+
+
 def build_file_from_blob(
     blob: Blob,
     mode: int,
@@ -780,6 +904,8 @@ def build_file_from_blob(
     honor_filemode=True,
     tree_encoding="utf-8",
     symlink_fn=None,
+    worktree_root: Optional[Union[str, bytes]] = None,
+    checked: Optional[set[bytes]] = None,
 ):
     """Build a file or symlink on disk based on a Git object.
 
@@ -790,15 +916,28 @@ def build_file_from_blob(
       honor_filemode: An optional flag to honor core.filemode setting in
         config file, default is core.filemode=True, change executable bit
       symlink: Function to use for creating symlinks
+      worktree_root: Work tree root; when given, intermediate path
+        components are checked for symbolic links before anything is written.
+      checked: Optional cache of already verified directory prefixes, shared
+        with :func:`check_worktree_path`.
     Returns: stat object for the file
+    Raises:
+      UnsafePathError: if an intermediate component is a symbolic link.
     """
+    if worktree_root is not None:
+        if not isinstance(worktree_root, bytes):
+            worktree_root = os.fsencode(worktree_root)
+        relative = os.path.relpath(target_path, worktree_root)
+        check_worktree_path(worktree_root, _fs_to_tree_path(relative), checked)
+
     try:
         oldstat = os.lstat(target_path)
     except FileNotFoundError:
         oldstat = None
     contents = blob.as_raw_string()
     if stat.S_ISLNK(mode):
-        if oldstat:
+        if oldstat is not None:
+            # Remove the old entry itself, never the object it points at.
             os.unlink(target_path)
         if sys.platform == "win32":
             # os.readlink on Python3 on Windows requires a unicode string.
@@ -806,6 +945,13 @@ def build_file_from_blob(
             target_path = target_path.decode(tree_encoding)  # type: ignore
         (symlink_fn or symlink)(contents, target_path)
     else:
+        if oldstat is not None and stat.S_ISLNK(oldstat.st_mode):
+            # The tree entry is a regular file but the path currently holds a
+            # link. Replace the link itself; do not read or write the object
+            # it points at (which may be outside the work tree).
+            os.unlink(target_path)
+            oldstat = None
+
         if oldstat is not None and oldstat.st_size == len(contents):
             with open(target_path, "rb") as f:
                 if f.read() == contents:
@@ -875,9 +1021,21 @@ def build_index_from_tree(
     if not isinstance(root_path, bytes):
         root_path = os.fsencode(root_path)
 
-    for entry in iter_tree_contents(object_store, tree_id):
-        if not validate_path(entry.path, validate_path_element):
-            continue
+    entries = [
+        entry
+        for entry in iter_tree_contents(object_store, tree_id)
+        if validate_path(entry.path, validate_path_element)
+    ]
+
+    # Preflight every path before touching the work tree. A rejected path
+    # anywhere in the tree (including the last one) must leave the work tree
+    # untouched. Only the tree entries are walked here; blob contents are not
+    # loaded. The ``checked`` cache means each directory is lstat-ed once.
+    checked: set[bytes] = set()
+    for entry in entries:
+        check_worktree_path(root_path, entry.path, checked)
+
+    for entry in entries:
         full_path = _tree_to_fs_path(root_path, entry.path)
 
         if not os.path.exists(os.path.dirname(full_path)):
@@ -898,6 +1056,8 @@ def build_index_from_tree(
                 full_path,
                 honor_filemode=honor_filemode,
                 symlink_fn=symlink_fn,
+                worktree_root=root_path,
+                checked=checked,
             )
 
         # Add file to index

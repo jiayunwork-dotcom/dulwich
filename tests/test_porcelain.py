@@ -39,6 +39,7 @@ from unittest import skipIf
 from dulwich import porcelain
 from dulwich.diff_tree import tree_changes
 from dulwich.errors import CommitError
+from dulwich.index import UnsafePathError, commit_tree
 from dulwich.objects import ZERO_SHA, Blob, Tag, Tree
 from dulwich.porcelain import (
     CheckoutError,  # Hypothetical or real error class
@@ -1660,6 +1661,63 @@ class ResetFileTests(PorcelainTestCase):
         with open(full_path) as f:
             self.assertEqual("hello", f.read())
 
+    @skipIf(sys.platform == "win32", "symlinks are not supported on Windows")
+    def test_reset_file_replaces_final_symlink(self) -> None:
+        sentinel = os.path.join(self.test_dir, "sentinel")
+        with open(sentinel, "wb") as f:
+            f.write(b"SENTINEL")
+        victim = os.path.join(self.repo.path, "victim")
+        os.symlink(sentinel, victim)
+
+        blob = Blob.from_string(b"from-commit")
+        self.repo.object_store.add_object(blob)
+        tree_id = commit_tree(
+            self.repo.object_store, [(b"victim", blob.id, stat.S_IFREG | 0o644)]
+        )
+        self.repo.do_commit(
+            b"victim",
+            tree=tree_id,
+            committer=b"Jane <jane@example.com>",
+            author=b"John <john@example.com>",
+        )
+
+        porcelain.reset_file(self.repo, "victim", target=b"HEAD")
+
+        self.assertFalse(os.path.islink(victim))
+        with open(victim, "rb") as f:
+            self.assertEqual(b"from-commit", f.read())
+        with open(sentinel, "rb") as f:
+            self.assertEqual(b"SENTINEL", f.read())
+
+    @skipIf(sys.platform == "win32", "symlinks are not supported on Windows")
+    def test_reset_file_rejects_symlinked_parent(self) -> None:
+        outside = os.path.join(self.test_dir, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(self.repo.path, "linkdir"))
+        _commit_tree_file(self.repo, b"linkdir", b"evil", b"PWNED")
+
+        with self.assertRaises(UnsafePathError) as cm:
+            porcelain.reset_file(self.repo, os.path.join("linkdir", "evil"))
+
+        self.assertIn("linkdir", str(cm.exception))
+        self.assertEqual([], os.listdir(outside))
+
+
+def _commit_tree_file(repo, dirname, filename, content):
+    """Commit ``dirname/filename`` as a real nested tree."""
+    blob = Blob.from_string(content)
+    repo.object_store.add_object(blob)
+    tree_id = commit_tree(
+        repo.object_store, [(dirname + b"/" + filename, blob.id, stat.S_IFREG | 0o644)]
+    )
+    repo.do_commit(
+        b"add " + dirname + b"/" + filename,
+        tree=tree_id,
+        committer=b"Jane <jane@example.com>",
+        author=b"John <john@example.com>",
+    )
+    return tree_id
+
 
 def _commit_file_with_content(repo, filename, content):
     file_path = os.path.join(repo.path, filename)
@@ -2036,6 +2094,97 @@ class CheckoutTests(PorcelainTestCase):
         self.assertTrue(os.path.isfile(os.path.join(target_repo.path, "bar")))
 
         target_repo.close()
+
+
+@skipIf(sys.platform == "win32", "symlinks are not supported on Windows")
+class CheckoutSymlinkBoundaryTests(PorcelainTestCase):
+    """checkout_branch must not restore files through existing symlinks."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sentinel = os.path.join(self.test_dir, "sentinel")
+        with open(self.sentinel, "wb") as f:
+            f.write(b"SENTINEL")
+        # master has a normal file, so the working tree is not empty.
+        _commit_file_with_content(self.repo, "normal", "normal\n")
+        self.master = self.repo.head()
+
+    def _make_evil_branch(self):
+        """Create branch 'evil' whose tree contains linkdir/evil."""
+        blob = Blob.from_string(b"PWNED")
+        self.repo.object_store.add_object(blob)
+        tree_id = commit_tree(
+            self.repo.object_store, [(b"linkdir/evil", blob.id, stat.S_IFREG | 0o644)]
+        )
+        commit_id = self.repo.do_commit(
+            b"evil",
+            tree=tree_id,
+            committer=b"Jane <jane@example.com>",
+            author=b"John <john@example.com>",
+            ref=b"refs/heads/evil",
+        )
+        return commit_id
+
+    def _outside_linkdir(self):
+        outside = os.path.join(self.test_dir, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(self.repo.path, "linkdir"))
+        return outside
+
+    def _assert_unchanged(self, head, index, outside):
+        self.assertEqual(head, self.repo.head())
+        self.assertEqual(index, {p: e.sha for p, e in self.repo.open_index().items()})
+        self.assertEqual([], os.listdir(outside))
+        with open(self.sentinel, "rb") as f:
+            self.assertEqual(b"SENTINEL", f.read())
+
+    def test_force_checkout_rejects_before_head_or_index(self):
+        self._make_evil_branch()
+        outside = self._outside_linkdir()
+        head = self.repo.head()
+        index = {p: e.sha for p, e in self.repo.open_index().items()}
+
+        with self.assertRaises(UnsafePathError):
+            porcelain.checkout_branch(self.repo, b"evil", force=True)
+
+        self._assert_unchanged(head, index, outside)
+        self.assertTrue(os.path.islink(os.path.join(self.repo.path, "linkdir")))
+
+    def test_non_force_checkout_rejects_before_head_or_index(self):
+        self._make_evil_branch()
+        outside = self._outside_linkdir()
+        head = self.repo.head()
+        index = {p: e.sha for p, e in self.repo.open_index().items()}
+
+        with self.assertRaises(UnsafePathError):
+            porcelain.checkout_branch(self.repo, b"evil", force=False)
+
+        self._assert_unchanged(head, index, outside)
+
+    def test_force_checkout_final_symlink_replaced(self):
+        blob = Blob.from_string(b"from-commit")
+        self.repo.object_store.add_object(blob)
+        tree_id = commit_tree(
+            self.repo.object_store, [(b"victim", blob.id, stat.S_IFREG | 0o644)]
+        )
+        commit_id = self.repo.do_commit(
+            b"victim",
+            tree=tree_id,
+            committer=b"Jane <jane@example.com>",
+            author=b"John <john@example.com>",
+            ref=b"refs/heads/victim",
+        )
+        victim = os.path.join(self.repo.path, "victim")
+        os.symlink(self.sentinel, victim)
+
+        porcelain.checkout_branch(self.repo, b"victim", force=True)
+
+        self.assertEqual(commit_id, self.repo.head())
+        self.assertFalse(os.path.islink(victim))
+        with open(victim, "rb") as f:
+            self.assertEqual(b"from-commit", f.read())
+        with open(self.sentinel, "rb") as f:
+            self.assertEqual(b"SENTINEL", f.read())
 
 
 class SubmoduleTests(PorcelainTestCase):

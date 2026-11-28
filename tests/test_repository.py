@@ -30,7 +30,7 @@ import sys
 import tempfile
 import warnings
 
-from dulwich import errors, objects, porcelain
+from dulwich import errors, index, objects, porcelain
 from dulwich.config import Config
 from dulwich.errors import NotGitRepository
 from dulwich.object_store import tree_lookup_path
@@ -1493,6 +1493,97 @@ class BuildRepoRootTests(TestCase):
         r.reset_index()
         status = list(porcelain.status(self._repo))
         self.assertEqual([{"add": [], "delete": [], "modify": []}, [], ["b"]], status)
+
+    @skipIf(sys.platform == "win32", "symlinks are not supported on Windows")
+    def test_reset_index_replaces_final_symlink(self) -> None:
+        r = self._repo
+        sentinel = os.path.join(os.path.dirname(r.path.rstrip(os.sep)), "sentinel")
+        with open(sentinel, "wb") as f:
+            f.write(b"SENTINEL")
+        victim = os.path.join(r.path, "victim")
+        os.symlink(sentinel, victim)
+
+        blob = objects.Blob.from_string(b"from-commit")
+        r.object_store.add_object(blob)
+        tree_id = index.commit_tree(
+            r.object_store, [(b"victim", blob.id, stat.S_IFREG | 0o644)]
+        )
+        r.do_commit(
+            b"add victim",
+            tree=tree_id,
+            committer=b"Test Committer <test@nodomain.com>",
+            author=b"Test Author <test@nodomain.com>",
+        )
+
+        r.reset_index()
+
+        self.assertFalse(os.path.islink(victim))
+        with open(victim, "rb") as f:
+            self.assertEqual(b"from-commit", f.read())
+        with open(sentinel, "rb") as f:
+            self.assertEqual(b"SENTINEL", f.read())
+
+    @skipIf(sys.platform == "win32", "symlinks are not supported on Windows")
+    def test_reset_index_rejects_symlinked_parent(self) -> None:
+        r = self._repo
+        outside = os.path.join(os.path.dirname(r.path.rstrip(os.sep)), "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(r.path, "linkdir"))
+
+        blob = objects.Blob.from_string(b"PWNED")
+        r.object_store.add_object(blob)
+        tree_id = index.commit_tree(
+            r.object_store, [(b"linkdir/evil", blob.id, stat.S_IFREG | 0o644)]
+        )
+        r.do_commit(
+            b"add evil",
+            tree=tree_id,
+            committer=b"Test Committer <test@nodomain.com>",
+            author=b"Test Author <test@nodomain.com>",
+        )
+        head_before = r.head()
+        index_before = {p: e.sha for p, e in r.open_index().items()}
+
+        with self.assertRaises(index.UnsafePathError) as cm:
+            r.reset_index()
+
+        self.assertIn("linkdir", str(cm.exception))
+        self.assertEqual([], os.listdir(outside))
+        self.assertEqual(head_before, r.head())
+        self.assertEqual(index_before, {p: e.sha for p, e in r.open_index().items()})
+
+    @skipIf(sys.platform == "win32", "symlinks are not supported on Windows")
+    def test_reset_index_symlinks_false_final_link_bounded(self) -> None:
+        r = self._repo
+        cfg = r.get_config()
+        cfg.set(b"core", b"symlinks", False)
+        cfg.write_to_path()
+        sentinel = os.path.join(os.path.dirname(r.path.rstrip(os.sep)), "sentinel")
+        with open(sentinel, "wb") as f:
+            f.write(b"SENTINEL")
+        victim = os.path.join(r.path, "victim")
+        os.symlink(sentinel, victim)
+
+        blob = objects.Blob.from_string(b"link-target-text")
+        r.object_store.add_object(blob)
+        tree_id = index.commit_tree(
+            r.object_store, [(b"victim", blob.id, stat.S_IFLNK)]
+        )
+        r.do_commit(
+            b"add symlink",
+            tree=tree_id,
+            committer=b"Test Committer <test@nodomain.com>",
+            author=b"Test Author <test@nodomain.com>",
+        )
+
+        r.reset_index()
+
+        # With core.symlinks=false the link is materialized as text.
+        self.assertFalse(os.path.islink(victim))
+        with open(victim, "rb") as f:
+            self.assertEqual(b"link-target-text", f.read())
+        with open(sentinel, "rb") as f:
+            self.assertEqual(b"SENTINEL", f.read())
 
     @skipIf(
         sys.platform in ("win32", "darwin"),

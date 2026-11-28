@@ -1,3 +1,14 @@
+0.22.9	UNRELEASED
+
+ * Refuse to restore working tree files through symlinked directories.
+   A tree entry whose intermediate directory is a symlink (pointing inside,
+   outside or dangling) is now rejected before any file is written, so
+   ``Repo.reset_index``, ``porcelain.reset_file`` and
+   ``porcelain.checkout_branch`` (both forced and not) cannot be tricked into
+   writing outside the work tree. A symlink at the final component is
+   replaced by the tree entry rather than followed, including when
+   ``core.symlinks=false``.
+
 0.22.8	2025-03-02
 
  * Allow passing in plain strings to ``dulwich.porcelain.tag_create``

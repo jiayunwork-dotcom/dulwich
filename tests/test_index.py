@@ -33,6 +33,7 @@ from dulwich.index import (
     Index,
     IndexEntry,
     SerializedIndexEntry,
+    UnsafePathError,
     _fs_to_tree_path,
     _tree_to_fs_path,
     build_index_from_tree,
@@ -652,6 +653,273 @@ class BuildIndexTests(TestCase):
             self.assertTrue(os.path.isdir(cpath))
             self.assertEqual(index[b"c"].mode, S_IFGITLINK)  # mode
             self.assertEqual(index[b"c"].sha, c.id)  # sha
+
+
+class WorktreeBoundaryTests(TestCase):
+    """Restoring a tree must never write through a symbolic link.
+
+    A link at the final path component is replaced; a link at any
+    intermediate directory component makes the restore fail before anything
+    is written.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        if not can_symlink():
+            self.skipTest("Requires symlink support")
+        self.repo_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo_dir)
+        self.repo = Repo.init(self.repo_dir)
+        self.addCleanup(self.repo.close)
+        self.sentinel = os.path.join(self.repo_dir, "sentinel")
+        with open(self.sentinel, "wb") as f:
+            f.write(b"SENTINEL-CONTENT")
+
+    def _sentinel_contents(self):
+        with open(self.sentinel, "rb") as f:
+            return f.read()
+
+    def _make_tree(self, entries):
+        blobs = []
+        triples = []
+        for path, contents, mode in entries:
+            blob = Blob.from_string(contents)
+            blobs.append(blob)
+            triples.append((path, blob.id, mode))
+        self.repo.object_store.add_objects([(b, None) for b in blobs])
+        return commit_tree(self.repo.object_store, triples)
+
+    def _build(self, tree_id):
+        build_index_from_tree(
+            self.repo.path, self.repo.index_path(), self.repo.object_store, tree_id
+        )
+
+    def test_final_symlink_replaced_with_regular_file(self) -> None:
+        victim = os.path.join(self.repo_dir, "victim")
+        os.symlink(self.sentinel, victim)
+        tree_id = self._make_tree([(b"victim", b"from-commit", stat.S_IFREG | 0o644)])
+
+        self._build(tree_id)
+
+        self.assertFalse(os.path.islink(victim))
+        with open(victim, "rb") as f:
+            self.assertEqual(b"from-commit", f.read())
+        self.assertEqual(b"SENTINEL-CONTENT", self._sentinel_contents())
+
+    def test_final_dangling_symlink_replaced_with_regular_file(self) -> None:
+        victim = os.path.join(self.repo_dir, "victim")
+        os.symlink(os.path.join(self.repo_dir, "does-not-exist"), victim)
+        tree_id = self._make_tree([(b"victim", b"from-commit", stat.S_IFREG | 0o644)])
+
+        self._build(tree_id)
+
+        self.assertFalse(os.path.islink(victim))
+        with open(victim, "rb") as f:
+            self.assertEqual(b"from-commit", f.read())
+
+    def test_commit_symlink_restored_as_link(self) -> None:
+        tree_id = self._make_tree([(b"link", b"some/target", stat.S_IFLNK)])
+
+        self._build(tree_id)
+
+        self.assertTrue(os.path.islink(os.path.join(self.repo_dir, "link")))
+        self.assertEqual(
+            "some/target", os.readlink(os.path.join(self.repo_dir, "link"))
+        )
+
+    def test_symlink_replaced_by_regular_file_keeps_mode(self) -> None:
+        link_dir = os.path.join(self.repo_dir, "d")
+        os.mkdir(link_dir)
+        os.symlink("old-target", os.path.join(link_dir, "f"))
+        tree_id = self._make_tree([(b"d/f", b"#!/bin/sh\n", stat.S_IFREG | 0o755)])
+
+        self._build(tree_id)
+
+        path = os.path.join(link_dir, "f")
+        self.assertFalse(os.path.islink(path))
+        with open(path, "rb") as f:
+            self.assertEqual(b"#!/bin/sh\n", f.read())
+        self.assertEqual(0o755, stat.S_IMODE(os.stat(path).st_mode))
+
+    def test_intermediate_symlink_outside_rejected(self) -> None:
+        outside = os.path.join(self.repo_dir, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(self.repo_dir, "linkdir"))
+        tree_id = self._make_tree(
+            [(b"linkdir/evil", b"PWNED", stat.S_IFREG | 0o644)]
+        )
+
+        with self.assertRaises(UnsafePathError) as cm:
+            self._build(tree_id)
+
+        self.assertIn("linkdir", str(cm.exception))
+        self.assertEqual([], os.listdir(outside))
+        self.assertFalse(os.path.exists(os.path.join(outside, "evil")))
+
+    def test_intermediate_symlink_inside_rejected(self) -> None:
+        inside = os.path.join(self.repo_dir, "inside")
+        os.mkdir(inside)
+        os.symlink(inside, os.path.join(self.repo_dir, "linkdir"))
+        tree_id = self._make_tree(
+            [(b"linkdir/evil", b"PWNED", stat.S_IFREG | 0o644)]
+        )
+
+        with self.assertRaises(UnsafePathError):
+            self._build(tree_id)
+
+        self.assertEqual([], os.listdir(inside))
+
+    def test_intermediate_dangling_symlink_rejected(self) -> None:
+        os.symlink(
+            os.path.join(self.repo_dir, "missing"), os.path.join(self.repo_dir, "linkdir")
+        )
+        tree_id = self._make_tree(
+            [(b"linkdir/evil", b"PWNED", stat.S_IFREG | 0o644)]
+        )
+
+        with self.assertRaises(UnsafePathError):
+            self._build(tree_id)
+
+        self.assertFalse(os.path.exists(os.path.join(self.repo_dir, "linkdir", "evil")))
+
+    def test_unsafe_path_last_writes_nothing(self) -> None:
+        outside = os.path.join(self.repo_dir, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(self.repo_dir, "zzz"))
+        safe_path = os.path.join(self.repo_dir, "aaa_safe")
+        tree_id = self._make_tree(
+            [
+                (b"aaa_safe", b"safe", stat.S_IFREG | 0o644),
+                (b"zzz/evil", b"PWNED", stat.S_IFREG | 0o644),
+            ]
+        )
+
+        with self.assertRaises(UnsafePathError):
+            self._build(tree_id)
+
+        # The safe entry (sorted first) must not have been written either.
+        self.assertFalse(os.path.exists(safe_path))
+        self.assertFalse(os.path.exists(self.repo.index_path()))
+        self.assertEqual([], os.listdir(outside))
+
+    def test_core_symlinks_false_still_bounded(self) -> None:
+        tree_id = self._make_tree([(b"victim", b"target-text", stat.S_IFLNK)])
+        # Emulate core.symlinks=false: the tree link becomes a regular file.
+        os.symlink(self.sentinel, os.path.join(self.repo_dir, "victim"))
+
+        def write_target_text(source, target) -> None:
+            with open(target, "w" + ("b" if isinstance(source, bytes) else "")) as f:
+                f.write(source)
+
+        build_index_from_tree(
+            self.repo.path,
+            self.repo.index_path(),
+            self.repo.object_store,
+            tree_id,
+            symlink_fn=write_target_text,
+        )
+
+        victim = os.path.join(self.repo_dir, "victim")
+        self.assertFalse(os.path.islink(victim))
+        with open(victim, "rb") as f:
+            self.assertEqual(b"target-text", f.read())
+        self.assertEqual(b"SENTINEL-CONTENT", self._sentinel_contents())
+
+    def test_core_symlinks_false_intermediate_rejected(self) -> None:
+        outside = os.path.join(self.repo_dir, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(self.repo_dir, "linkdir"))
+        tree_id = self._make_tree([(b"linkdir/evil", b"target-text", stat.S_IFLNK)])
+
+        def write_target_text(source, target) -> None:
+            with open(target, "w" + ("b" if isinstance(source, bytes) else "")) as f:
+                f.write(source)
+
+        with self.assertRaises(UnsafePathError):
+            build_index_from_tree(
+                self.repo.path,
+                self.repo.index_path(),
+                self.repo.object_store,
+                tree_id,
+                symlink_fn=write_target_text,
+            )
+
+        self.assertEqual([], os.listdir(outside))
+
+    def test_unsafe_intermediate_does_not_load_blobs(self) -> None:
+        outside = os.path.join(self.repo_dir, "outside")
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(self.repo_dir, "linkdir"))
+        tree_id = self._make_tree([(b"linkdir/evil", b"PWNED", stat.S_IFREG | 0o644)])
+        real_store = self.repo.object_store
+
+        class CountingStore:
+            def __init__(self, store):
+                self._store = store
+                self.blob_fetches = 0
+
+            def __getitem__(self, name):
+                obj = self._store[name]
+                if isinstance(obj, Blob):
+                    self.blob_fetches += 1
+                return obj
+
+            def __contains__(self, name):
+                return name in self._store
+
+        store = CountingStore(real_store)
+        with self.assertRaises(UnsafePathError):
+            build_index_from_tree(
+                self.repo.path, self.repo.index_path(), store, tree_id
+            )
+        # Tree objects are needed for the walk, but no blob is materialized.
+        self.assertEqual(0, store.blob_fetches)
+
+    def test_safe_tree_materialization_unchanged(self) -> None:
+        tree_id = self._make_tree(
+            [
+                (b"a", b"file a", stat.S_IFREG | 0o644),
+                (b"bin/run", b"#!/bin/sh\n", stat.S_IFREG | 0o755),
+                (b"link", b"a", stat.S_IFLNK),
+            ]
+        )
+        tree = self.repo.object_store[tree_id]
+
+        self._build(tree_id)
+
+        index = self.repo.open_index()
+        for name, expected_mode, expected_sha in tree.iteritems():
+            if stat.S_ISDIR(expected_mode):
+                continue
+            entry = index[name]
+            self.assertEqual(expected_sha, entry.sha)
+            self.assertEqual(expected_mode, entry.mode)
+        run = os.path.join(self.repo_dir, "bin", "run")
+        self.assertEqual(0o755, stat.S_IMODE(os.stat(run).st_mode))
+        with open(run, "rb") as f:
+            self.assertEqual(b"#!/bin/sh\n", f.read())
+        with open(os.path.join(self.repo_dir, "a"), "rb") as f:
+            self.assertEqual(b"file a", f.read())
+
+    def test_checked_cache_avoids_repeated_lstat(self) -> None:
+        from unittest import mock
+
+        from dulwich.index import check_worktree_paths
+
+        os.makedirs(os.path.join(self.repo_dir, "d1", "d2"))
+        paths = [b"d1/d2/f%d" % i for i in range(10)] + [b"d1/g"]
+        real_lstat = os.lstat
+        calls = []
+
+        def counting_lstat(path, *args, **kwargs):
+            calls.append(path)
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("dulwich.index.os.lstat", counting_lstat):
+            check_worktree_paths(self.repo_dir, paths)
+
+        # d1 and d1/d2 are each inspected once, not once per file.
+        self.assertEqual(2, len(calls))
 
 
 class GetUnstagedChangesTests(TestCase):
