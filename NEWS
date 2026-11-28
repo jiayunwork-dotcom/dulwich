@@ -1,3 +1,12 @@
+dev
+
+ * Add optional pack receive budgets (``PackReceiveLimits``) that bound the
+   per-entry inflation size, the total fully-resolved pack size and the delta
+   chain depth. The budget is enforced by the shared pack decoding, index
+   generation, ``DiskObjectStore``/``MemoryObjectStore`` pack import and
+   ``GitClient.fetch``; a rejected pack leaves the target unchanged and
+   raises ``PackLimitExceeded``. (Jelmer Vernooĳ)
+
 0.22.8	2025-03-02
 
  * Allow passing in plain strings to ``dulwich.porcelain.tag_create``

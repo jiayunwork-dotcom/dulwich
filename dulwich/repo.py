@@ -450,7 +450,9 @@ class BaseRepo:
         """
         raise NotImplementedError(self.open_index)
 
-    def fetch(self, target, determine_wants=None, progress=None, depth=None):
+    def fetch(
+        self, target, determine_wants=None, progress=None, depth=None, limits=None
+    ):
         """Fetch objects into another repository.
 
         Args:
@@ -459,6 +461,9 @@ class BaseRepo:
             fetch.
           progress: Optional progress function
           depth: Optional shallow fetch depth
+          limits: Optional :class:`~dulwich.pack.PackReceiveLimits` budget
+            applied while importing the generated pack. When a limit is
+            exceeded the target is left untouched.
         Returns: The local refs
         """
         if determine_wants is None:
@@ -469,7 +474,7 @@ class BaseRepo:
             progress=progress,
             depth=depth,
         )
-        target.object_store.add_pack_data(count, pack_data, progress)
+        target.object_store.add_pack_data(count, pack_data, progress, limits=limits)
         return self.get_refs()
 
     def fetch_pack_data(

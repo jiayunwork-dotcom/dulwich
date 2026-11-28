@@ -66,6 +66,8 @@ from .pack import (
     PackHint,
     PackIndexer,
     PackInflater,
+    PackReceiveBudget,
+    PackReceiveLimits,
     PackStreamCopier,
     UnpackedObject,
     extend_pack,
@@ -370,23 +372,37 @@ class PackBasedObjectStore(BaseObjectStore):
         self._pack_cache: dict[str, Pack] = {}
         self.pack_compression_level = pack_compression_level
 
-    def add_pack(self) -> tuple[BytesIO, Callable[[], None], Callable[[], None]]:
-        """Add a new pack to this object store."""
+    def add_pack(
+        self, *, limits: Optional[PackReceiveLimits] = None
+    ) -> tuple[BytesIO, Callable[[], None], Callable[[], None]]:
+        """Add a new pack to this object store.
+
+        Args:
+          limits: Optional receive budget enforced when the pack is
+            committed.
+        """
         raise NotImplementedError(self.add_pack)
 
     def add_pack_data(
-        self, count: int, unpacked_objects: Iterator[UnpackedObject], progress=None
+        self,
+        count: int,
+        unpacked_objects: Iterator[UnpackedObject],
+        progress=None,
+        *,
+        limits: Optional[PackReceiveLimits] = None,
     ) -> None:
         """Add pack data to this object store.
 
         Args:
           count: Number of items to add
           pack_data: Iterator over pack data tuples
+          limits: Optional receive budget enforced while the generated pack
+            is being indexed.
         """
         if count == 0:
             # Don't bother writing an empty pack file
             return
-        f, commit, abort = self.add_pack()
+        f, commit, abort = self.add_pack(limits=limits)
         try:
             write_pack_data(
                 f.write,
@@ -883,7 +899,9 @@ class DiskObjectStore(PackBasedObjectStore):
         suffix = suffix.decode("ascii")
         return os.path.join(self.pack_dir, "pack-" + suffix)
 
-    def _complete_pack(self, f, path, num_objects, indexer, progress=None):
+    def _complete_pack(
+        self, f, path, num_objects, indexer, progress=None, limits=None
+    ):
         """Move a specific file containing a pack into the pack directory.
 
         Note: The file should be on the same file system as the
@@ -893,51 +911,78 @@ class DiskObjectStore(PackBasedObjectStore):
           f: Open file object for the pack.
           path: Path to the pack file.
           indexer: A PackIndexer for indexing the pack.
+          limits: Optional receive limits; enforced while the pack is
+            resolved and indexed.
+
+        On any failure the temporary pack file is removed, so nothing this
+        pack contributed becomes visible in the store.
         """
         entries = []
-        for i, entry in enumerate(indexer):
-            if progress is not None:
-                progress(f"generating index: {i}/{num_objects}\r".encode("ascii"))
-            entries.append(entry)
-
-        pack_sha, extra_entries = extend_pack(
-            f,
-            indexer.ext_refs(),
-            get_raw=self.get_raw,
-            compression_level=self.pack_compression_level,
-            progress=progress,
-        )
-        f.flush()
+        pack_sha = None
+        moved = False
+        index_path = None
         try:
-            fileno = f.fileno()
-        except AttributeError:
-            pass
-        else:
-            os.fsync(fileno)
-        f.close()
+            for i, entry in enumerate(indexer):
+                if progress is not None:
+                    progress(f"generating index: {i}/{num_objects}\r".encode("ascii"))
+                entries.append(entry)
 
-        entries.extend(extra_entries)
+            pack_sha, extra_entries = extend_pack(
+                f,
+                indexer.ext_refs(),
+                get_raw=self.get_raw,
+                compression_level=self.pack_compression_level,
+                progress=progress,
+            )
+            f.flush()
+            try:
+                fileno = f.fileno()
+            except AttributeError:
+                pass
+            else:
+                os.fsync(fileno)
+            f.close()
 
-        # Move the pack in.
-        entries.sort()
-        pack_base_name = self._get_pack_basepath(entries)
+            entries.extend(extra_entries)
 
-        for pack in self.packs:
-            if pack._basename == pack_base_name:
-                return pack
+            # Move the pack in.
+            entries.sort()
+            pack_base_name = self._get_pack_basepath(entries)
 
-        target_pack_path = pack_base_name + ".pack"
-        target_index_path = pack_base_name + ".idx"
-        if sys.platform == "win32":
-            # Windows might have the target pack file lingering. Attempt
-            # removal, silently passing if the target does not exist.
-            with suppress(FileNotFoundError):
-                os.remove(target_pack_path)
-        os.rename(path, target_pack_path)
+            for pack in self.packs:
+                if pack._basename == pack_base_name:
+                    return pack
 
-        # Write the index.
-        with GitFile(target_index_path, "wb", mask=PACK_MODE) as index_file:
-            write_pack_index(index_file, entries, pack_sha)
+            target_pack_path = pack_base_name + ".pack"
+            target_index_path = pack_base_name + ".idx"
+            if sys.platform == "win32":
+                # Windows might have the target pack file lingering. Attempt
+                # removal, silently passing if the target does not exist.
+                with suppress(FileNotFoundError):
+                    os.remove(target_pack_path)
+            os.rename(path, target_pack_path)
+            moved = True
+
+            # Write the index.
+            index_path = target_index_path
+            with GitFile(target_index_path, "wb", mask=PACK_MODE) as index_file:
+                write_pack_index(index_file, entries, pack_sha)
+        except BaseException:
+            # Roll back anything this failed import may have touched. The
+            # temporary file has not been renamed yet in the common case;
+            # if it has, remove the partial pack and index too.
+            if not moved:
+                with suppress(FileNotFoundError):
+                    f.close()
+                with suppress(FileNotFoundError):
+                    os.remove(path)
+            else:
+                with suppress(FileNotFoundError):
+                    os.remove(target_pack_path)
+                if index_path is not None:
+                    with suppress(FileNotFoundError):
+                        os.remove(index_path)
+            raise
 
         # Add the pack to the store and return it.
         final_pack = Pack(pack_base_name)
@@ -945,7 +990,7 @@ class DiskObjectStore(PackBasedObjectStore):
         self._add_cached_pack(pack_base_name, final_pack)
         return final_pack
 
-    def add_thin_pack(self, read_all, read_some, progress=None):
+    def add_thin_pack(self, read_all, read_some, progress=None, *, limits=None):
         """Add a new thin pack to this object store.
 
         Thin packs are packs that contain deltas with parents that exist
@@ -957,22 +1002,41 @@ class DiskObjectStore(PackBasedObjectStore):
             requested bytes are read.
           read_some: Read function that returns at least one byte, but may
             not return the number of bytes requested.
+          limits: Optional :class:`~dulwich.pack.PackReceiveLimits` budget.
         Returns: A Pack object pointing at the now-completed thin pack in the
             objects/pack directory.
+
+        Raises:
+          PackLimitExceeded: if the pack exceeds the configured budget. The
+            store is left unchanged and the temporary file removed.
         """
         import tempfile
 
         fd, path = tempfile.mkstemp(dir=self.path, prefix="tmp_pack_")
-        with os.fdopen(fd, "w+b") as f:
-            os.chmod(path, PACK_MODE)
-            indexer = PackIndexer(f, resolve_ext_ref=self.get_raw)
-            copier = PackStreamCopier(read_all, read_some, f, delta_iter=indexer)
-            copier.verify(progress=progress)
-            return self._complete_pack(f, path, len(copier), indexer, progress=progress)
+        try:
+            with os.fdopen(fd, "w+b") as f:
+                os.chmod(path, PACK_MODE)
+                indexer = PackIndexer(
+                    f, resolve_ext_ref=self.get_raw, limits=limits
+                )
+                copier = PackStreamCopier(
+                    read_all, read_some, f, delta_iter=indexer, limits=limits
+                )
+                copier.verify(progress=progress)
+                return self._complete_pack(
+                    f, path, len(copier), indexer, progress=progress, limits=limits
+                )
+        except BaseException:
+            with suppress(FileNotFoundError):
+                os.remove(path)
+            raise
 
-    def add_pack(self):
+    def add_pack(self, *, limits=None):
         """Add a new pack to this object store.
 
+        Args:
+          limits: Optional :class:`~dulwich.pack.PackReceiveLimits` budget
+            enforced when the pack is committed.
         Returns: Fileobject to write to, a commit function to
             call when the pack is finished and an abort
             function.
@@ -986,19 +1050,28 @@ class DiskObjectStore(PackBasedObjectStore):
         def commit():
             if f.tell() > 0:
                 f.seek(0)
-                with PackData(path, f) as pd:
-                    indexer = PackIndexer.for_pack_data(
-                        pd, resolve_ext_ref=self.get_raw
-                    )
-                    return self._complete_pack(f, path, len(pd), indexer)
+                try:
+                    with PackData(path, f) as pd:
+                        indexer = PackIndexer.for_pack_data(
+                            pd, resolve_ext_ref=self.get_raw, limits=limits
+                        )
+                        return self._complete_pack(
+                            f, path, len(pd), indexer, limits=limits
+                        )
+                except BaseException:
+                    with suppress(FileNotFoundError):
+                        os.remove(path)
+                    raise
             else:
                 f.close()
                 os.remove(path)
                 return None
 
         def abort() -> None:
-            f.close()
-            os.remove(path)
+            with suppress(FileNotFoundError):
+                f.close()
+            with suppress(FileNotFoundError):
+                os.remove(path)
 
         return f, commit, abort
 
@@ -1129,12 +1202,15 @@ class MemoryObjectStore(BaseObjectStore):
         for obj, path in objects:
             self.add_object(obj)
 
-    def add_pack(self):
+    def add_pack(self, *, limits: Optional[PackReceiveLimits] = None):
         """Add a new pack to this object store.
 
         Because this object store doesn't support packs, we extract and add the
         individual objects.
 
+        Args:
+          limits: Optional receive budget enforced when the pack is
+            committed.
         Returns: Fileobject to write to and a commit function to
             call when the pack is finished.
         """
@@ -1147,9 +1223,23 @@ class MemoryObjectStore(BaseObjectStore):
             if size > 0:
                 f.seek(0)
                 p = PackData.from_file(f, size)
-                for obj in PackInflater.for_pack_data(p, self.get_raw):
-                    self.add_object(obj)
-                p.close()
+                try:
+                    if limits is None or not limits.is_enabled:
+                        for obj in PackInflater.for_pack_data(p, self.get_raw):
+                            self.add_object(obj)
+                    else:
+                        # Resolve everything first so that a limit violation
+                        # leaves the store untouched.
+                        objects = list(
+                            PackInflater.for_pack_data(
+                                p, self.get_raw, limits=limits
+                            )
+                        )
+                        for obj in objects:
+                            self.add_object(obj)
+                finally:
+                    p.close()
+                    f.close()
             else:
                 f.close()
 
@@ -1159,18 +1249,36 @@ class MemoryObjectStore(BaseObjectStore):
         return f, commit, abort
 
     def add_pack_data(
-        self, count: int, unpacked_objects: Iterator[UnpackedObject], progress=None
+        self,
+        count: int,
+        unpacked_objects: Iterator[UnpackedObject],
+        progress=None,
+        *,
+        limits: Optional[PackReceiveLimits] = None,
     ) -> None:
         """Add pack data to this object store.
 
         Args:
           count: Number of items to add
           pack_data: Iterator over pack data tuples
+          limits: Optional receive budget applied to the generated objects.
         """
+        if limits is None or not limits.is_enabled:
+            for unpacked_object in unpacked_objects:
+                self.add_object(unpacked_object.sha_file())
+            return
+        # With a budget, resolve and validate everything first so that a
+        # limit violation leaves the store untouched.
+        objects = []
+        budget = PackReceiveBudget(limits)
         for unpacked_object in unpacked_objects:
-            self.add_object(unpacked_object.sha_file())
+            obj = unpacked_object.sha_file()
+            budget.add_object(obj.raw_length())
+            objects.append(obj)
+        for obj in objects:
+            self.add_object(obj)
 
-    def add_thin_pack(self, read_all, read_some, progress=None) -> None:
+    def add_thin_pack(self, read_all, read_some, progress=None, *, limits=None) -> None:
         """Add a new thin pack to this object store.
 
         Thin packs are packs that contain deltas with parents that exist
@@ -1182,10 +1290,11 @@ class MemoryObjectStore(BaseObjectStore):
             requested bytes are read.
           read_some: Read function that returns at least one byte, but may
             not return the number of bytes requested.
+          limits: Optional :class:`~dulwich.pack.PackReceiveLimits` budget.
         """
-        f, commit, abort = self.add_pack()
+        f, commit, abort = self.add_pack(limits=limits)
         try:
-            copier = PackStreamCopier(read_all, read_some, f)
+            copier = PackStreamCopier(read_all, read_some, f, limits=limits)
             copier.verify()
         except BaseException:
             abort()
@@ -1678,9 +1787,11 @@ class BucketBasedObjectStore(PackBasedObjectStore):
     def _upload_pack(self, basename, pack_file, index_file) -> None:
         raise NotImplementedError
 
-    def add_pack(self):
+    def add_pack(self, *, limits=None):
         """Add a new pack to this object store.
 
+        Args:
+          limits: Optional receive budget enforced while indexing.
         Returns: Fileobject to write to, a commit function to
             call when the pack is finished and an abort
             function.
@@ -1698,7 +1809,11 @@ class BucketBasedObjectStore(PackBasedObjectStore):
 
             pf.seek(0)
             p = PackData(pf.name, pf)
-            entries = p.sorted_entries()
+            try:
+                entries = p.sorted_entries(limits=limits)
+            except BaseException:
+                pf.close()
+                raise
             basename = iter_sha1(entry[0] for entry in entries).decode("ascii")
             idxf = tempfile.SpooledTemporaryFile(
                 max_size=PACK_SPOOL_FILE_MAX_SIZE, prefix="incoming-"

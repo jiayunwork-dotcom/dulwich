@@ -17,6 +17,8 @@ Documentation
 
     protocol
 
+    pack-receive-budget
+
     tutorial/index
 
     api/index

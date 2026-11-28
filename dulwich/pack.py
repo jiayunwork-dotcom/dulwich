@@ -36,6 +36,7 @@ a pointer in to the corresponding packfile.
 import binascii
 from collections import defaultdict, deque
 from contextlib import suppress
+from dataclasses import dataclass
 from io import BytesIO, UnsupportedOperation
 
 try:
@@ -102,6 +103,170 @@ class UnresolvedDeltas(Exception):
 
     def __init__(self, shas) -> None:
         self.shas = shas
+
+
+@dataclass(frozen=True)
+class PackReceiveLimits:
+    """Optional resource budget applied while receiving a pack.
+
+    All limits are inclusive: a pack that uses exactly the limit is
+    accepted, anything above it is rejected. A value of ``None`` disables
+    the corresponding check, and a completely default instance leaves the
+    pre-existing behaviour untouched.
+
+    Args:
+      max_object_size: Maximum number of bytes that may be produced by
+        inflating a single pack entry, and maximum size of a single fully
+        delta-resolved object (including thin-pack bases borrowed from the
+        target object store). This is checked against the bytes actually
+        produced, so a bogus (too small) size in the entry header cannot be
+        used to sneak past it.
+      max_total_size: Maximum sum of the sizes of all fully resolved objects
+        contributed by this pack. Every pack entry counts once, even if it
+        resolves to an object already present in the store; objects borrowed
+        from outside the pack do not count.
+      max_delta_depth: Maximum delta chain depth. Entries stored as complete
+        objects (and external bases) have depth 0; every OFS_DELTA/REF_DELTA
+        link adds one. Both in-pack and external bases are followed.
+    """
+
+    max_object_size: Optional[int] = None
+    max_total_size: Optional[int] = None
+    max_delta_depth: Optional[int] = None
+
+    @property
+    def is_enabled(self) -> bool:
+        return (
+            self.max_object_size is not None
+            or self.max_total_size is not None
+            or self.max_delta_depth is not None
+        )
+
+
+class PackLimitExceeded(Exception):
+    """A pack exceeded one of the limits configured in PackReceiveLimits.
+
+    This is raised for a *policy* decision (a size or depth budget), never
+    for malformed data; corruption continues to be reported through the
+    usual zlib/``ChecksumMismatch``/``ApplyDeltaError``/``UnresolvedDeltas``
+    exceptions so callers can tell the two situations apart.
+
+    Attributes:
+      limit_name: Name of the exhausted limit (``max_object_size``,
+        ``max_total_size`` or ``max_delta_depth``).
+      limit: The configured value of that limit.
+      actual: What was measured when the limit was exceeded (bytes produced,
+        bytes accounted, or chain depth).
+      object_offset: Offset of the offending entry in the pack, or ``None``
+        if the failure is not tied to a single entry.
+      entry_index: Zero-based index of the offending entry in the pack, or
+        ``None`` if unknown.
+      subject: Whether the violation was found while inflating the entry
+        itself (``"entry"``) or while resolving its deltas (``"object"``).
+    """
+
+    def __init__(
+        self,
+        limit_name: str,
+        limit: int,
+        actual: int,
+        *,
+        object_offset: Optional[int] = None,
+        entry_index: Optional[int] = None,
+        subject: str = "entry",
+    ) -> None:
+        self.limit_name = limit_name
+        self.limit = limit
+        self.actual = actual
+        self.object_offset = object_offset
+        self.entry_index = entry_index
+        self.subject = subject
+        Exception.__init__(self, self._format_message())
+
+    def _format_message(self) -> str:
+        location = ""
+        if self.entry_index is not None:
+            location = f" entry {self.entry_index}"
+        if self.object_offset is not None:
+            location += f" (offset {self.object_offset})"
+        return (
+            f"pack {self.subject} exceeds {self.limit_name} {self.limit}: "
+            f"actual {self.actual}{location}"
+        )
+
+    def set_location(
+        self,
+        *,
+        object_offset: Optional[int] = None,
+        entry_index: Optional[int] = None,
+        subject: Optional[str] = None,
+    ) -> "PackLimitExceeded":
+        """Attach location information and refresh the message in place."""
+        if object_offset is not None:
+            self.object_offset = object_offset
+        if entry_index is not None:
+            self.entry_index = entry_index
+        if subject is not None:
+            self.subject = subject
+        self.args = (self._format_message(),)
+        return self
+
+
+class PackReceiveBudget:
+    """Tracks cumulative accounting while receiving a single pack.
+
+    The per-entry inflation bound and the delta depth bound are enforced at
+    the point where the bytes/links are produced; this helper covers the
+    aggregate budget: the sum of the sizes of every fully resolved object
+    contributed by the pack (each pack entry counted once, external bases
+    never counted).
+    """
+
+    def __init__(self, limits: Optional[PackReceiveLimits]) -> None:
+        self.limits = limits
+        self.total_size = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.limits is not None and self.limits.is_enabled
+
+    def add_object(
+        self,
+        size: int,
+        *,
+        object_offset: Optional[int] = None,
+        entry_index: Optional[int] = None,
+    ) -> None:
+        """Account for one fully resolved pack object.
+
+        Raises:
+          PackLimitExceeded: if any applicable limit is exceeded.
+        """
+        limits = self.limits
+        if limits is None:
+            return
+        if limits.max_object_size is not None and size > limits.max_object_size:
+            raise PackLimitExceeded(
+                "max_object_size",
+                limits.max_object_size,
+                size,
+                object_offset=object_offset,
+                entry_index=entry_index,
+                subject="object",
+            )
+        self.total_size += size
+        if (
+            limits.max_total_size is not None
+            and self.total_size > limits.max_total_size
+        ):
+            raise PackLimitExceeded(
+                "max_total_size",
+                limits.max_total_size,
+                self.total_size,
+                object_offset=object_offset,
+                entry_index=entry_index,
+                subject="object",
+            )
 
 
 class ObjectContainer(Protocol):
@@ -286,6 +451,7 @@ def read_zlib_chunks(
     unpacked: UnpackedObject,
     include_comp: bool = False,
     buffer_size: int = _ZLIB_BUFSIZE,
+    max_size: Optional[int] = None,
 ) -> bytes:
     """Read zlib data from a buffer.
 
@@ -305,10 +471,15 @@ def read_zlib_chunks(
         * crc32
       include_comp: If True, include compressed data in the result.
       buffer_size: Size of the read buffer.
+      max_size: Optional upper bound on the number of decompressed bytes.
+        The bound is enforced against data actually produced, not against
+        the size recorded in the object header, and decompression is stopped
+        before any byte past the bound is added to ``decomp_chunks``.
     Returns: Leftover unused data from the decompression.
 
     Raises:
       zlib.error: if a decompression error occurred.
+      PackLimitExceeded: if ``max_size`` is exceeded.
     """
     if unpacked.decomp_len <= -1:
         raise ValueError("non-negative zlib data stream size expected")
@@ -318,25 +489,59 @@ def read_zlib_chunks(
     decomp_chunks = unpacked.decomp_chunks
     decomp_len = 0
     crc32 = unpacked.crc32
+    pending: Optional[bytes] = None
+    unused = b""
 
     while True:
-        add = read_some(buffer_size)
-        if not add:
-            raise zlib.error("EOF before end of zlib stream")
-        comp_chunks.append(add)
-        decomp = decomp_obj.decompress(add)
+        if pending is None:
+            add = read_some(buffer_size)
+            if not add:
+                raise zlib.error("EOF before end of zlib stream")
+        else:
+            add = pending
+            pending = None
+
+        remaining = None if max_size is None else max_size - decomp_len
+        # A max_length of 0 means "unlimited" to zlib, so when the budget is
+        # already exhausted we ask for at most one byte and treat any output
+        # as a limit violation. That byte is never exposed to the caller.
+        max_length = None if remaining is None else max(remaining, 1)
+        if max_length is None:
+            decomp = decomp_obj.decompress(add)
+        else:
+            decomp = decomp_obj.decompress(add, max_length)
+
+        unconsumed_tail = decomp_obj.unconsumed_tail
+        unused = decomp_obj.unused_data
+        # Bytes of ``add`` that were actually consumed by the stream, i.e.
+        # everything except a trailing unconsumed/leftover suffix.
+        consumed = add[: len(add) - len(unconsumed_tail) - len(unused)]
+        if crc32 is not None:
+            crc32 = binascii.crc32(consumed, crc32)
+        if include_comp:
+            comp_chunks.append(consumed)
+
+        if remaining is not None and decomp_len + len(decomp) > max_size:
+            # Do not expose the offending bytes; the caller sees a limit
+            # error rather than an object that is too large.
+            raise PackLimitExceeded(
+                "max_object_size",
+                max_size,
+                decomp_len + len(decomp),
+                subject="entry",
+            )
         decomp_len += len(decomp)
         decomp_chunks.append(decomp)
-        unused = decomp_obj.unused_data
+
+        if unconsumed_tail:
+            # zlib stopped because the output budget was reached; feed the
+            # remainder back so the trailer/leftover can be detected on the
+            # next iteration (where any further output trips the limit).
+            pending = unconsumed_tail
+            continue
         if unused:
-            left = len(unused)
-            if crc32 is not None:
-                crc32 = binascii.crc32(add[:-left], crc32)
-            if include_comp:
-                comp_chunks[-1] = add[:-left]
             break
-        elif crc32 is not None:
-            crc32 = binascii.crc32(add, crc32)
+
     if crc32 is not None:
         crc32 &= 0xFFFFFFFF
 
@@ -862,6 +1067,9 @@ def unpack_object(
     compute_crc32=False,
     include_comp=False,
     zlib_bufsize=_ZLIB_BUFSIZE,
+    max_size: Optional[int] = None,
+    offset: Optional[int] = None,
+    entry_index: Optional[int] = None,
 ) -> tuple[UnpackedObject, bytes]:
     """Unpack a Git object.
 
@@ -874,6 +1082,13 @@ def unpack_object(
         False, the returned CRC32 will be None.
       include_comp: If True, include compressed data in the result.
       zlib_bufsize: An optional buffer size for zlib operations.
+      max_size: Optional bound on the number of bytes this entry may inflate
+        to. It is enforced against bytes actually produced rather than the
+        size declared in the entry header.
+      offset: Optional offset of this entry in its pack, used to report the
+        location of limit violations.
+      entry_index: Optional zero-based index of this entry in its pack, used
+        to report the location of limit violations.
     Returns: A tuple of (unpacked, unused), where unused is the unused data
         leftover from decompression, and unpacked in an UnpackedObject with
         the following attrs set:
@@ -885,6 +1100,9 @@ def unpack_object(
         * decomp_chunks
         * decomp_len
         * crc32          (if compute_crc32 is True)
+
+    Raises:
+      PackLimitExceeded: if ``max_size`` is exceeded.
     """
     if read_some is None:
         read_some = read_all
@@ -924,12 +1142,20 @@ def unpack_object(
     unpacked = UnpackedObject(
         type_num, delta_base=delta_base, decomp_len=size, crc32=crc32
     )
-    unused = read_zlib_chunks(
-        read_some,
-        unpacked,
-        buffer_size=zlib_bufsize,
-        include_comp=include_comp,
-    )
+    if offset is not None:
+        unpacked.offset = offset
+    try:
+        unused = read_zlib_chunks(
+            read_some,
+            unpacked,
+            buffer_size=zlib_bufsize,
+            include_comp=include_comp,
+            max_size=max_size,
+        )
+    except PackLimitExceeded as exc:
+        # Enrich the error with the location of the offending entry.
+        exc.set_location(object_offset=offset, entry_index=entry_index)
+        raise
     return unpacked, unused
 
 
@@ -1027,12 +1253,18 @@ class PackStreamReader:
     def __len__(self) -> int:
         return self._num_objects
 
-    def read_objects(self, compute_crc32=False) -> Iterator[UnpackedObject]:
+    def read_objects(
+        self, compute_crc32=False, limits: Optional[PackReceiveLimits] = None
+    ) -> Iterator[UnpackedObject]:
         """Read the objects in this pack file.
 
         Args:
           compute_crc32: If True, compute the CRC32 of the compressed
             data. If False, the returned CRC32 will be None.
+          limits: Optional receive limits. Only the per-entry inflation
+            bound (``max_object_size``) is applied here; total size and
+            delta depth are enforced by :class:`DeltaChainIterator` once the
+            whole stream has been recorded.
         Returns: Iterator over UnpackedObjects with the following members set:
             offset
             obj_type_num
@@ -1046,10 +1278,12 @@ class PackStreamReader:
           ChecksumMismatch: if the checksum of the pack contents does not
             match the checksum in the pack trailer.
           zlib.error: if an error occurred during zlib decompression.
+          PackLimitExceeded: if a configured limit was exceeded.
           IOError: if an error occurred writing to the output file.
         """
         pack_version, self._num_objects = read_pack_header(self.read)
 
+        max_size = None if limits is None else limits.max_object_size
         for i in range(self._num_objects):
             offset = self.offset
             unpacked, unused = unpack_object(
@@ -1057,6 +1291,9 @@ class PackStreamReader:
                 read_some=self.recv,
                 compute_crc32=compute_crc32,
                 zlib_bufsize=self._zlib_bufsize,
+                max_size=max_size,
+                offset=offset,
+                entry_index=i,
             )
             unpacked.offset = offset
 
@@ -1088,7 +1325,9 @@ class PackStreamCopier(PackStreamReader):
     appropriate and written out to the given file-like object.
     """
 
-    def __init__(self, read_all, read_some, outfile, delta_iter=None) -> None:
+    def __init__(
+        self, read_all, read_some, outfile, delta_iter=None, limits=None
+    ) -> None:
         """Initialize the copier.
 
         Args:
@@ -1099,10 +1338,13 @@ class PackStreamCopier(PackStreamReader):
           outfile: File-like object to write output through.
           delta_iter: Optional DeltaChainIterator to record deltas as we
             read them.
+          limits: Optional receive limits; the per-entry inflation bound is
+            applied while copying.
         """
         super().__init__(read_all, read_some=read_some)
         self.outfile = outfile
         self._delta_iter = delta_iter
+        self._limits = limits
 
     def _read(self, read, size):
         """Read data from the read callback and write it to the file."""
@@ -1117,7 +1359,7 @@ class PackStreamCopier(PackStreamReader):
         throw.
         """
         i = 0  # default count of entries if read_objects() is empty
-        for i, unpacked in enumerate(self.read_objects()):
+        for i, unpacked in enumerate(self.read_objects(limits=self._limits)):
             if self._delta_iter:
                 self._delta_iter.record(unpacked)
             if progress is not None:
@@ -1263,16 +1505,27 @@ class PackData:
         """
         return compute_file_sha(self._file, end_ofs=-20).digest()
 
-    def iter_unpacked(self, *, include_comp: bool = False):
+    def iter_unpacked(
+        self,
+        *,
+        include_comp: bool = False,
+        limits: Optional[PackReceiveLimits] = None,
+    ):
         self._file.seek(self._header_size)
 
         if self._num_objects is None:
             return
 
-        for _ in range(self._num_objects):
+        max_size = None if limits is None else limits.max_object_size
+        for i in range(self._num_objects):
             offset = self._file.tell()
             unpacked, unused = unpack_object(
-                self._file.read, compute_crc32=False, include_comp=include_comp
+                self._file.read,
+                compute_crc32=False,
+                include_comp=include_comp,
+                max_size=max_size,
+                offset=offset,
+                entry_index=i,
             )
             unpacked.offset = offset
             yield unpacked
@@ -1280,17 +1533,24 @@ class PackData:
             self._file.seek(-len(unused), SEEK_CUR)
 
     def iterentries(
-        self, progress=None, resolve_ext_ref: Optional[ResolveExtRefFn] = None
+        self,
+        progress=None,
+        resolve_ext_ref: Optional[ResolveExtRefFn] = None,
+        limits: Optional[PackReceiveLimits] = None,
     ):
         """Yield entries summarizing the contents of this pack.
 
         Args:
           progress: Progress function, called with current and total
             object count.
+          resolve_ext_ref: Optional callable to resolve external bases.
+          limits: Optional receive limits to enforce.
         Returns: iterator of tuples with (sha, offset, crc32)
         """
         num_objects = self._num_objects
-        indexer = PackIndexer.for_pack_data(self, resolve_ext_ref=resolve_ext_ref)
+        indexer = PackIndexer.for_pack_data(
+            self, resolve_ext_ref=resolve_ext_ref, limits=limits
+        )
         for i, result in enumerate(indexer):
             if progress is not None:
                 progress(i, num_objects)
@@ -1300,61 +1560,78 @@ class PackData:
         self,
         progress: Optional[ProgressFn] = None,
         resolve_ext_ref: Optional[ResolveExtRefFn] = None,
+        limits: Optional[PackReceiveLimits] = None,
     ):
         """Return entries in this pack, sorted by SHA.
 
         Args:
           progress: Progress function, called with current and total
             object count
+          resolve_ext_ref: Optional callable to resolve external bases.
+          limits: Optional receive limits to enforce.
         Returns: Iterator of tuples with (sha, offset, crc32)
         """
         return sorted(
-            self.iterentries(progress=progress, resolve_ext_ref=resolve_ext_ref)
+            self.iterentries(
+                progress=progress, resolve_ext_ref=resolve_ext_ref, limits=limits
+            )
         )
 
-    def create_index_v1(self, filename, progress=None, resolve_ext_ref=None):
+    def create_index_v1(
+        self, filename, progress=None, resolve_ext_ref=None, limits=None
+    ):
         """Create a version 1 file for this data file.
 
         Args:
           filename: Index filename.
           progress: Progress report function
+          resolve_ext_ref: Optional callable to resolve external bases.
+          limits: Optional receive limits to enforce.
         Returns: Checksum of index file
         """
         entries = self.sorted_entries(
-            progress=progress, resolve_ext_ref=resolve_ext_ref
+            progress=progress, resolve_ext_ref=resolve_ext_ref, limits=limits
         )
         with GitFile(filename, "wb") as f:
             return write_pack_index_v1(f, entries, self.calculate_checksum())
 
-    def create_index_v2(self, filename, progress=None, resolve_ext_ref=None):
+    def create_index_v2(
+        self, filename, progress=None, resolve_ext_ref=None, limits=None
+    ):
         """Create a version 2 index file for this data file.
 
         Args:
           filename: Index filename.
           progress: Progress report function
+          resolve_ext_ref: Optional callable to resolve external bases.
+          limits: Optional receive limits to enforce.
         Returns: Checksum of index file
         """
         entries = self.sorted_entries(
-            progress=progress, resolve_ext_ref=resolve_ext_ref
+            progress=progress, resolve_ext_ref=resolve_ext_ref, limits=limits
         )
         with GitFile(filename, "wb") as f:
             return write_pack_index_v2(f, entries, self.calculate_checksum())
 
-    def create_index(self, filename, progress=None, version=2, resolve_ext_ref=None):
+    def create_index(
+        self, filename, progress=None, version=2, resolve_ext_ref=None, limits=None
+    ):
         """Create an  index file for this data file.
 
         Args:
           filename: Index filename.
           progress: Progress report function
+          resolve_ext_ref: Optional callable to resolve external bases.
+          limits: Optional receive limits to enforce.
         Returns: Checksum of index file
         """
         if version == 1:
             return self.create_index_v1(
-                filename, progress, resolve_ext_ref=resolve_ext_ref
+                filename, progress, resolve_ext_ref=resolve_ext_ref, limits=limits
             )
         elif version == 2:
             return self.create_index_v2(
-                filename, progress, resolve_ext_ref=resolve_ext_ref
+                filename, progress, resolve_ext_ref=resolve_ext_ref, limits=limits
             )
         else:
             raise ValueError(f"unknown index format {version}")
@@ -1372,12 +1649,22 @@ class PackData:
             raise ChecksumMismatch(stored, actual)
 
     def get_unpacked_object_at(
-        self, offset: int, *, include_comp: bool = False
+        self,
+        offset: int,
+        *,
+        include_comp: bool = False,
+        limits: Optional[PackReceiveLimits] = None,
     ) -> UnpackedObject:
         """Given offset in the packfile return a UnpackedObject."""
         assert offset >= self._header_size
+        max_size = None if limits is None else limits.max_object_size
         self._file.seek(offset)
-        unpacked, _ = unpack_object(self._file.read, include_comp=include_comp)
+        unpacked, _ = unpack_object(
+            self._file.read,
+            include_comp=include_comp,
+            max_size=max_size,
+            offset=offset,
+        )
         unpacked.offset = offset
         return unpacked
 
@@ -1418,24 +1705,36 @@ class DeltaChainIterator(Generic[T]):
     * decomp_chunks
     * decomp_len
     * crc32          (if _compute_crc32 is True)
+
+    If ``limits`` is provided, the iterator enforces a
+    :class:`PackReceiveLimits` budget while resolving objects. Each pack
+    entry is resolved exactly once, so the total-size counter naturally
+    counts duplicate objects once per entry and never counts bases borrowed
+    from outside the pack.
     """
 
     _compute_crc32 = False
     _include_comp = False
 
-    def __init__(self, file_obj, *, resolve_ext_ref=None) -> None:
+    def __init__(self, file_obj, *, resolve_ext_ref=None, limits=None) -> None:
         self._file = file_obj
         self._resolve_ext_ref = resolve_ext_ref
+        self._limits: Optional[PackReceiveLimits] = limits
         self._pending_ofs: dict[int, list[int]] = defaultdict(list)
         self._pending_ref: dict[bytes, list[int]] = defaultdict(list)
         self._full_ofs: list[tuple[int, int]] = []
         self._ext_refs: list[bytes] = []
+        # Offset -> zero-based entry position, and the running totals used
+        # for budget accounting.
+        self._offset_index: dict[int, int] = {}
+        self._recorded_count = 0
+        self._budget = PackReceiveBudget(limits)
 
     @classmethod
-    def for_pack_data(cls, pack_data: PackData, resolve_ext_ref=None):
-        walker = cls(None, resolve_ext_ref=resolve_ext_ref)
+    def for_pack_data(cls, pack_data: PackData, resolve_ext_ref=None, limits=None):
+        walker = cls(None, resolve_ext_ref=resolve_ext_ref, limits=limits)
         walker.set_pack_data(pack_data)
-        for unpacked in pack_data.iter_unpacked(include_comp=False):
+        for unpacked in pack_data.iter_unpacked(include_comp=False, limits=limits):
             walker.record(unpacked)
         return walker
 
@@ -1447,8 +1746,9 @@ class DeltaChainIterator(Generic[T]):
         *,
         allow_missing: bool = False,
         resolve_ext_ref=None,
+        limits=None,
     ):
-        walker = cls(None, resolve_ext_ref=resolve_ext_ref)
+        walker = cls(None, resolve_ext_ref=resolve_ext_ref, limits=limits)
         walker.set_pack_data(pack.data)
         todo = set()
         for sha in shas:
@@ -1480,6 +1780,8 @@ class DeltaChainIterator(Generic[T]):
     def record(self, unpacked: UnpackedObject) -> None:
         type_num = unpacked.pack_type_num
         offset = unpacked.offset
+        self._offset_index.setdefault(offset, self._recorded_count)
+        self._recorded_count += 1
         if type_num == OFS_DELTA:
             base_offset = offset - unpacked.delta_base
             self._pending_ofs[base_offset].append(offset)
@@ -1494,7 +1796,7 @@ class DeltaChainIterator(Generic[T]):
 
     def _walk_all_chains(self):
         for offset, type_num in self._full_ofs:
-            yield from self._follow_chain(offset, type_num, None)
+            yield from self._follow_chain(offset, type_num, None, 0)
         yield from self._walk_ref_chains()
         assert not self._pending_ofs, repr(self._pending_ofs)
 
@@ -1517,12 +1819,39 @@ class DeltaChainIterator(Generic[T]):
                 # get popped via a _follow_chain call, or we will raise an
                 # error below.
                 continue
+            self._check_external_base(chunks, pending)
             self._ext_refs.append(base_sha)
             self._pending_ref.pop(base_sha)
             for new_offset in pending:
-                yield from self._follow_chain(new_offset, type_num, chunks)
+                # Bases borrowed from outside the pack have depth zero and
+                # do not count towards the pack's total size budget.
+                yield from self._follow_chain(new_offset, type_num, chunks, 0)
 
         self._ensure_no_pending()
+
+    def _check_external_base(self, chunks, pending) -> None:
+        """Check a borrowed (thin-pack) base against per-object limits.
+
+        The base is not counted towards the total-size budget (it is not
+        contributed by this pack) but it must still respect the single
+        object size bound. ``pending`` lists the in-pack entries that refer
+        to it, and the first of them is reported as the location.
+        """
+        limits = self._limits
+        if limits is None or limits.max_object_size is None:
+            return
+        size = chunks_length(chunks)
+        if size > limits.max_object_size:
+            offset = pending[0] if pending else None
+            entry_index = self._offset_index.get(offset) if offset is not None else None
+            raise PackLimitExceeded(
+                "max_object_size",
+                limits.max_object_size,
+                size,
+                object_offset=offset,
+                entry_index=entry_index,
+                subject="object",
+            )
 
     def _result(self, unpacked: UnpackedObject) -> T:
         raise NotImplementedError
@@ -1530,28 +1859,74 @@ class DeltaChainIterator(Generic[T]):
     def _resolve_object(
         self, offset: int, obj_type_num: int, base_chunks: list[bytes]
     ) -> UnpackedObject:
+        max_size = None if self._limits is None else self._limits.max_object_size
+        entry_index = self._offset_index.get(offset)
         self._file.seek(offset)
         unpacked, _ = unpack_object(
             self._file.read,
             include_comp=self._include_comp,
             compute_crc32=self._compute_crc32,
+            max_size=max_size,
+            offset=offset,
+            entry_index=entry_index,
         )
-        unpacked.offset = offset
         if base_chunks is None:
             assert unpacked.pack_type_num == obj_type_num
         else:
             assert unpacked.pack_type_num in DELTA_TYPES
             unpacked.obj_type_num = obj_type_num
-            unpacked.obj_chunks = apply_delta(base_chunks, unpacked.decomp_chunks)
+            try:
+                unpacked.obj_chunks = apply_delta(
+                    base_chunks, unpacked.decomp_chunks, max_size=max_size
+                )
+            except PackLimitExceeded as exc:
+                exc.set_location(
+                    object_offset=offset, entry_index=entry_index, subject="object"
+                )
+                raise
         return unpacked
 
-    def _follow_chain(self, offset: int, obj_type_num: int, base_chunks: list[bytes]):
+    def _account(self, unpacked: UnpackedObject, depth: int) -> None:
+        """Check a resolved entry against the configured limits."""
+        limits = self._limits
+        if limits is None:
+            return
+        offset = unpacked.offset
+        entry_index = self._offset_index.get(offset)
+        if limits.max_delta_depth is not None and depth > limits.max_delta_depth:
+            raise PackLimitExceeded(
+                "max_delta_depth",
+                limits.max_delta_depth,
+                depth,
+                object_offset=offset,
+                entry_index=entry_index,
+                subject="object",
+            )
+        size = chunks_length(unpacked.obj_chunks)
+        self._budget.add_object(size, object_offset=offset, entry_index=entry_index)
+
+    def _follow_chain(
+        self,
+        offset: int,
+        obj_type_num: int,
+        base_chunks: list[bytes],
+        base_depth: int = 0,
+    ):
         # Unlike PackData.get_object_at, there is no need to cache offsets as
         # this approach by design inflates each object exactly once.
-        todo = [(offset, obj_type_num, base_chunks)]
+        #
+        # ``base_depth`` is the delta chain depth of the base object this
+        # entry is expressed against (zero for an in-pack full object or an
+        # externally borrowed base).
+        todo = [(offset, obj_type_num, base_chunks, base_depth)]
         while todo:
-            (offset, obj_type_num, base_chunks) = todo.pop()
+            (offset, obj_type_num, base_chunks, base_depth) = todo.pop()
             unpacked = self._resolve_object(offset, obj_type_num, base_chunks)
+            if base_chunks is None:
+                depth = 0
+            else:
+                depth = base_depth + 1
+            self._account(unpacked, depth)
             yield self._result(unpacked)
 
             unblocked = chain(
@@ -1559,10 +1934,9 @@ class DeltaChainIterator(Generic[T]):
                 self._pending_ref.pop(unpacked.sha(), []),
             )
             todo.extend(
-                (new_offset, unpacked.obj_type_num, unpacked.obj_chunks)  # type: ignore
+                (new_offset, unpacked.obj_type_num, unpacked.obj_chunks, depth)  # type: ignore
                 for new_offset in unblocked
             )
-
     def __iter__(self) -> Iterator[T]:
         return self._walk_all_chains()
 
@@ -2281,12 +2655,19 @@ def create_delta(base_buf, target_buf):
             yield memoryview(target_buf)[o : o + s]
 
 
-def apply_delta(src_buf, delta):
+def apply_delta(src_buf, delta, max_size: Optional[int] = None):
     """Based on the similar function in git's patch-delta.c.
 
     Args:
       src_buf: Source buffer
       delta: Delta instructions
+      max_size: Optional bound on the size of the reconstructed object.
+        The bound is enforced while applying instructions (before the
+        oversized pieces are produced), and takes precedence over the size
+        declared in the delta header.
+    Raises:
+      ApplyDeltaError: if the delta is malformed
+      PackLimitExceeded: if ``max_size`` is exceeded
     """
     if not isinstance(src_buf, bytes):
         src_buf = b"".join(src_buf)
@@ -2295,6 +2676,15 @@ def apply_delta(src_buf, delta):
     out = []
     index = 0
     delta_length = len(delta)
+    out_len = 0
+
+    def check_size(amount: int) -> None:
+        nonlocal out_len
+        out_len += amount
+        if max_size is not None and out_len > max_size:
+            raise PackLimitExceeded(
+                "max_object_size", max_size, out_len, subject="object"
+            )
 
     def get_delta_header_size(delta, index):
         size = 0
@@ -2311,6 +2701,12 @@ def apply_delta(src_buf, delta):
     src_size, index = get_delta_header_size(delta, index)
     dest_size, index = get_delta_header_size(delta, index)
     assert src_size == len(src_buf), f"{src_size} vs {len(src_buf)}"
+    # Reject early (and without touching the base buffer) when the size
+    # recorded in the delta header already exceeds the budget.
+    if max_size is not None and dest_size > max_size:
+        raise PackLimitExceeded(
+            "max_object_size", max_size, dest_size, subject="object"
+        )
     while index < delta_length:
         cmd = ord(delta[index : index + 1])
         index += 1
@@ -2336,9 +2732,15 @@ def apply_delta(src_buf, delta):
                 or cp_size > dest_size
             ):
                 break
+            check_size(cp_size)
             out.append(src_buf[cp_off : cp_off + cp_size])
         elif cmd != 0:
-            out.append(delta[index : index + cmd])
+            literal = delta[index : index + cmd]
+            # A truncated literal is malformed data, not a budget problem;
+            # the final ``index != delta_length`` check reports it.
+            if len(literal) == cmd:
+                check_size(cmd)
+            out.append(literal)
             index += cmd
         else:
             raise ApplyDeltaError("Invalid opcode 0")
@@ -2680,31 +3082,37 @@ class Pack:
         return base_type, chunks
 
     def entries(
-        self, progress: Optional[ProgressFn] = None
+        self,
+        progress: Optional[ProgressFn] = None,
+        limits: Optional[PackReceiveLimits] = None,
     ) -> Iterator[PackIndexEntry]:
         """Yield entries summarizing the contents of this pack.
 
         Args:
           progress: Progress function, called with current and total
             object count.
+          limits: Optional receive limits to enforce.
         Returns: iterator of tuples with (sha, offset, crc32)
         """
         return self.data.iterentries(
-            progress=progress, resolve_ext_ref=self.resolve_ext_ref
+            progress=progress, resolve_ext_ref=self.resolve_ext_ref, limits=limits
         )
 
     def sorted_entries(
-        self, progress: Optional[ProgressFn] = None
+        self,
+        progress: Optional[ProgressFn] = None,
+        limits: Optional[PackReceiveLimits] = None,
     ) -> Iterator[PackIndexEntry]:
         """Return entries in this pack, sorted by SHA.
 
         Args:
           progress: Progress function, called with current and total
             object count
+          limits: Optional receive limits to enforce.
         Returns: Iterator of tuples with (sha, offset, crc32)
         """
         return self.data.sorted_entries(
-            progress=progress, resolve_ext_ref=self.resolve_ext_ref
+            progress=progress, resolve_ext_ref=self.resolve_ext_ref, limits=limits
         )
 
     def get_unpacked_object(
@@ -2781,8 +3189,20 @@ def extend_pack(
 
 try:
     from dulwich._pack import (  # type: ignore
-        apply_delta,  # type: ignore
+        apply_delta as _c_apply_delta,  # type: ignore
         bisect_find_sha,  # type: ignore
     )
 except ImportError:
     pass
+else:
+    # The optional Rust extension only implements the unbounded variant.
+    # Keep using it when no budget is requested, but fall back to the pure
+    # Python implementation when ``max_size`` is set, since the C version
+    # cannot stop before over-producing bytes.
+    _py_apply_delta = apply_delta
+
+    def apply_delta(src_buf, delta, max_size: Optional[int] = None):
+        """Based on the similar function in git's patch-delta.c."""
+        if max_size is not None:
+            return _py_apply_delta(src_buf, delta, max_size=max_size)
+        return _c_apply_delta(src_buf, delta)

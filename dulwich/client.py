@@ -71,6 +71,7 @@ from .errors import GitProtocolError, NotGitRepository, SendPackError
 from .pack import (
     PACK_SPOOL_FILE_MAX_SIZE,
     PackChunkGenerator,
+    PackReceiveLimits,
     UnpackedObject,
     write_pack_from_container,
 )
@@ -931,6 +932,7 @@ class GitClient:
         ref_prefix: Optional[list[Ref]] = None,
         filter_spec: Optional[bytes] = None,
         protocol_version: Optional[int] = None,
+        limits: Optional[PackReceiveLimits] = None,
     ) -> FetchPackResult:
         """Fetch into a target repository.
 
@@ -950,6 +952,10 @@ class GitClient:
             feature, and ignored otherwise.
           protocol_version: Desired Git protocol version. By default the highest
             mutually supported protocol version will be used.
+          limits: Optional :class:`~dulwich.pack.PackReceiveLimits` resource
+            budget for the received pack. When a limit is exceeded the fetch
+            fails with :class:`~dulwich.pack.PackLimitExceeded` and the target
+            repository is left untouched (objects, refs and shallow state).
 
         Returns:
           Dictionary with all remote refs (not just those fetched)
@@ -967,16 +973,20 @@ class GitClient:
             )
 
             def commit() -> None:
-                if f.tell():
-                    f.seek(0)
-                    target.object_store.add_thin_pack(f.read, None, progress=progress)  # type: ignore
-                f.close()
+                try:
+                    if f.tell():
+                        f.seek(0)
+                        target.object_store.add_thin_pack(
+                            f.read, None, progress=progress, limits=limits
+                        )  # type: ignore
+                finally:
+                    f.close()
 
             def abort() -> None:
                 f.close()
 
         else:
-            f, commit, abort = target.object_store.add_pack()
+            f, commit, abort = target.object_store.add_pack(limits=limits)
         try:
             result = self.fetch_pack(
                 path,
@@ -1831,6 +1841,7 @@ class LocalGitClient(GitClient):
         ref_prefix: Optional[list[Ref]] = None,
         filter_spec: Optional[bytes] = None,
         protocol_version: Optional[int] = None,
+        limits: Optional[PackReceiveLimits] = None,
         **kwargs,
     ):
         """Fetch into a target repository.
@@ -1849,6 +1860,7 @@ class LocalGitClient(GitClient):
           filter_spec: A git-rev-list-style object filter spec, as bytestring.
             Only used if the server supports the Git protocol-v2 'filter'
             feature, and ignored otherwise.
+          limits: Optional pack receive budget.
 
         Returns:
           FetchPackResult object
@@ -1860,6 +1872,7 @@ class LocalGitClient(GitClient):
                 determine_wants=determine_wants,
                 progress=progress,
                 depth=depth,
+                limits=limits,
             )
             return FetchPackResult(refs, r.refs.get_symrefs(), agent_string())
 
