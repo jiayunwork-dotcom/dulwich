@@ -5592,13 +5592,25 @@ def check_mailmap(repo: RepoPath, contact: Union[str, bytes]) -> bytes:
 def fsck(repo: RepoPath) -> Iterator[tuple[bytes, Exception]]:
     """Check a repository.
 
+    For local bare SHA-1 repositories without replacement references or
+    alternate object stores, this also walks the object graph reachable
+    from ``repo.get_refs()``: commit tree and parent edges, tree entries
+    and annotated tag targets are followed, submodule gitlinks are
+    skipped, and a parent edge leaving a commit in ``repo.get_shallow()``
+    is only ignored when the parent object is actually missing. Every
+    other missing edge is reported as a
+    :class:`dulwich.errors.GraphIntegrityError` whose ``source`` is the
+    reference name (for a dangling reference) or the 20 byte source
+    object ID, and whose ``target`` is the 20 byte missing object ID;
+    both are bytes.
+
     Args:
       repo: A path to the repository
-    Returns: Iterator over errors/warnings
+    Returns: Iterator over errors/warnings as ``(source, exception)``
+      tuples
     """
     with open_repo_closing(repo) as r:
         # TODO(jelmer): check pack files
-        # TODO(jelmer): check graph
         # TODO(jelmer): check refs
         for sha in r.object_store:
             o = r.object_store[sha]
@@ -5606,6 +5618,10 @@ def fsck(repo: RepoPath) -> Iterator[tuple[bytes, Exception]]:
                 o.check()
             except Exception as e:
                 yield (sha, e)
+        from .gc import check_graph_integrity, supports_graph_integrity_checks
+
+        if supports_graph_integrity_checks(r):
+            yield from check_graph_integrity(r)
 
 
 def stash_list(

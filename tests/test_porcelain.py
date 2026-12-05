@@ -7977,6 +7977,123 @@ class FsckTests(PorcelainTestCase):
         )
 
 
+class FsckGraphIntegrityTests(TestCase):
+    """Graph integrity checks are only enabled for bare repositories."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.test_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.test_dir)
+        self.repo_path = os.path.join(self.test_dir, "bare.git")
+        self.repo = Repo.init_bare(self.repo_path, mkdir=True)
+        self.addCleanup(self.repo.close)
+        blob = Blob.from_string(b"content")
+        self.repo.object_store.add_object(blob)
+        self.tree = Tree()
+        self.tree.add(b"file", 0o100644, blob.id)
+        self.repo.object_store.add_object(self.tree)
+
+    def _commit(self, parents=None, tree=None, message=b"message"):
+        commit = Commit()
+        commit.tree = (tree or self.tree).id
+        commit.parents = list(parents or [])
+        commit.author = commit.committer = b"Test User <test@example.com>"
+        commit.commit_time = commit.author_time = 1234567890
+        commit.commit_timezone = commit.author_timezone = 0
+        commit.message = message
+        self.repo.object_store.add_object(commit)
+        return commit
+
+    def test_intact_graph(self) -> None:
+        commit = self._commit()
+        self.repo.refs[b"refs/heads/main"] = commit.id
+        self.assertEqual([], list(porcelain.fsck(self.repo.path)))
+
+    def test_missing_parent_reported(self) -> None:
+        from dulwich.errors import GraphIntegrityError
+
+        missing_parent = bytes.fromhex("11" * 20)
+        commit = self._commit(parents=[missing_parent.hex().encode("ascii")])
+        self.repo.refs[b"refs/heads/main"] = commit.id
+        errors = list(porcelain.fsck(self.repo.path))
+        graph_errors = [(s, e) for s, e in errors
+                        if isinstance(e, GraphIntegrityError)]
+        self.assertEqual(1, len(graph_errors))
+        source, error = graph_errors[0]
+        self.assertEqual(bytes.fromhex(commit.id.decode("ascii")), source)
+        self.assertEqual(bytes.fromhex(commit.id.decode("ascii")), error.source)
+        self.assertEqual(missing_parent, error.target)
+
+    def test_shallow_missing_parent_not_reported(self) -> None:
+        from dulwich.errors import GraphIntegrityError
+
+        missing_parent = bytes.fromhex("11" * 20)
+        commit = self._commit(parents=[missing_parent.hex().encode("ascii")])
+        self.repo.refs[b"refs/heads/main"] = commit.id
+        self.repo.update_shallow({commit.id}, None)
+        errors = list(porcelain.fsck(self.repo.path))
+        self.assertFalse(
+            any(isinstance(e, GraphIntegrityError) for s, e in errors)
+        )
+
+    def test_dangling_ref_reports_refname(self) -> None:
+        from dulwich.errors import GraphIntegrityError
+
+        missing = bytes.fromhex("66" * 20)
+        self.repo.refs[b"refs/heads/dangling"] = missing.hex().encode("ascii")
+        errors = list(porcelain.fsck(self.repo.path))
+        graph_errors = [(s, e) for s, e in errors
+                        if isinstance(e, GraphIntegrityError)]
+        self.assertEqual(1, len(graph_errors))
+        source, error = graph_errors[0]
+        self.assertEqual(b"refs/heads/dangling", source)
+        self.assertEqual(missing, error.target)
+
+    def test_non_bare_repo_skips_graph_checks(self) -> None:
+        from dulwich.errors import GraphIntegrityError
+
+        non_bare_path = os.path.join(self.test_dir, "wt")
+        non_bare = Repo.init(non_bare_path, mkdir=True)
+        self.addCleanup(non_bare.close)
+        missing_parent = bytes.fromhex("11" * 20)
+        commit = Commit()
+        commit.tree = self.tree.id
+        commit.parents = [missing_parent.hex().encode("ascii")]
+        commit.author = commit.committer = b"Test User <test@example.com>"
+        commit.commit_time = commit.author_time = 1234567890
+        commit.commit_timezone = commit.author_timezone = 0
+        commit.message = b"broken"
+        non_bare.object_store.add_object(commit)
+        non_bare.refs[b"refs/heads/main"] = commit.id
+        errors = list(porcelain.fsck(non_bare.path))
+        self.assertFalse(
+            any(isinstance(e, GraphIntegrityError) for s, e in errors)
+        )
+
+    def test_gc_rejects_broken_graph(self) -> None:
+        from dulwich.errors import GraphIntegrityError
+
+        missing_parent = bytes.fromhex("11" * 20)
+        commit = self._commit(parents=[missing_parent.hex().encode("ascii")])
+        self.repo.refs[b"refs/heads/main"] = commit.id
+        with self.assertRaises(GraphIntegrityError):
+            porcelain.gc(self.repo.path, prune=True, grace_period=None)
+
+    def test_gc_dry_run_rejects_broken_graph(self) -> None:
+        from dulwich.errors import GraphIntegrityError
+
+        missing_parent = bytes.fromhex("11" * 20)
+        commit = self._commit(parents=[missing_parent.hex().encode("ascii")])
+        self.repo.refs[b"refs/heads/main"] = commit.id
+        with self.assertRaises(GraphIntegrityError):
+            porcelain.gc(
+                self.repo.path,
+                prune=True,
+                grace_period=None,
+                dry_run=True,
+            )
+
+
 class DescribeTests(PorcelainTestCase):
     def test_no_commits(self) -> None:
         self.assertRaises(KeyError, porcelain.describe, self.repo.path)

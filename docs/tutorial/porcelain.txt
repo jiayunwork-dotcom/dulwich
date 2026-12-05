@@ -45,3 +45,38 @@ Push changes
 
   >>> tr = porcelain.init("targetrepo")
   >>> r = porcelain.push("testrepo", "targetrepo", "master")
+
+Repository diagnostics
+----------------------
+
+``porcelain.fsck`` checks the objects in a repository and, for local
+bare SHA-1 repositories without replacement references or alternate
+object stores, also walks the object graph reachable from the
+references. A parent edge that leaves a commit listed in the shallow
+file is expected, but every other edge pointing at a missing object is
+reported as a ``dulwich.errors.GraphIntegrityError``::
+
+  >>> from dulwich.errors import GraphIntegrityError
+  >>> for source, error in porcelain.fsck("myrepo.git"):
+  ...     if isinstance(error, GraphIntegrityError):
+  ...         print(
+  ...             f"broken edge {error.source!r} -> {error.target!r}")
+
+``porcelain.gc`` (and ``dulwich.gc.garbage_collect``) use the same
+shallow boundary. When pruning is enabled they refuse to touch a
+repository whose reachable graph is broken, raising one of the errors
+``fsck`` would report - including in a dry run, and without modifying
+any references, the shallow boundary or object files::
+
+  >>> try:
+  ...     porcelain.gc("myrepo.git", prune=True, dry_run=True)
+  ... except GraphIntegrityError as error:
+  ...     print(f"gc refused: {error.target.hex()} is missing")
+
+The ``progress`` callback is told when the ``"Packing references"``
+stage is reached, even when the run is rejected afterwards. A second
+``Repo`` opened on the same repository may call
+``repo.update_shallow(new_shallow, new_unshallow)`` from within that
+callback; boundary updates completed before the callback returns are
+taken into account by the current run. With ``prune=False`` the
+historical behaviour is preserved and no integrity error is raised.

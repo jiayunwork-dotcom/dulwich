@@ -272,3 +272,44 @@ class HookError(Exception):
 
 class WorkingTreeModifiedError(Exception):
     """Indicates that the working tree has modifications that would be overwritten."""
+
+
+class GraphIntegrityError(Exception):
+    """Indicates that an edge in the object graph points at a missing object.
+
+    This is raised when an object reachable from a reference refers to
+    another object that is not present in the object store, unless the
+    edge crosses the shallow boundary of the repository (a parent edge
+    leaving a commit listed in the ``shallow`` file).
+
+    Attributes:
+      source: The reference name or the (20 byte) object ID of the object
+        that contains the broken edge.
+      target: The (20 byte) object ID of the missing object.
+    """
+
+    def __init__(self, source: bytes, target: bytes) -> None:
+        """Initialize a GraphIntegrityError.
+
+        Args:
+          source: Reference name, or object ID of the edge's starting
+            object.
+          target: Object ID of the missing target object.
+        """
+        self.source = source
+        self.target = target
+        if len(source) == 20:
+            source_str = binascii.hexlify(source).decode("ascii")
+        elif len(source) == 40:
+            source_str = source.decode("ascii")
+        else:
+            source_str = source.decode("utf-8", "replace")
+        target_str = (
+            binascii.hexlify(target).decode("ascii")
+            if len(target) == 20
+            else target.decode("ascii", "replace")
+        )
+        Exception.__init__(
+            self,
+            f"broken link from {source_str} to missing object {target_str}",
+        )

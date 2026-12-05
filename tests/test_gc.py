@@ -8,14 +8,20 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from dulwich.config import ConfigDict
+from dulwich.errors import GraphIntegrityError
 from dulwich.gc import (
     GCStats,
+    PACKING_REFERENCES,
+    assert_graph_intact,
+    check_graph_integrity,
+    find_missing_edges,
     find_reachable_objects,
     find_unreachable_objects,
     garbage_collect,
     maybe_auto_gc,
     prune_unreachable_objects,
     should_run_gc,
+    supports_graph_integrity_checks,
 )
 from dulwich.objects import Blob, Commit, Tag, Tree
 from dulwich.repo import MemoryRepo, Repo
@@ -441,6 +447,291 @@ class GCTestCase(TestCase):
         self.assertEqual(0, stats.bytes_freed)
 
 
+def _make_blob(repo, data):
+    blob = Blob.from_string(data)
+    repo.object_store.add_object(blob)
+    return blob
+
+
+def _make_tree(repo, entries=None):
+    tree = Tree()
+    for name, (mode, sha) in (entries or {}).items():
+        tree.add(name, mode, sha)
+    repo.object_store.add_object(tree)
+    return tree
+
+
+def _make_commit(repo, tree, parents=None, message=b"message"):
+    commit = Commit()
+    commit.tree = tree.id
+    commit.parents = list(parents or [])
+    commit.author = commit.committer = b"Test User <test@example.com>"
+    commit.commit_time = commit.author_time = 1234567890
+    commit.commit_timezone = commit.author_timezone = 0
+    commit.message = message
+    repo.object_store.add_object(commit)
+    return commit
+
+
+class GraphIntegrityTestCase(TestCase):
+    """Tests for the shared fsck/gc graph integrity boundary."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir)
+        self.bare_path = os.path.join(self.tmpdir, "bare.git")
+        self.repo = Repo.init_bare(self.bare_path, mkdir=True)
+        self.addCleanup(self.repo.close)
+        self.blob = _make_blob(self.repo, b"content")
+        self.tree = _make_tree(
+            self.repo, {b"file": (0o100644, self.blob.id)}
+        )
+        self.commit = _make_commit(self.repo, self.tree)
+        self.repo.refs[b"refs/heads/main"] = self.commit.id
+
+    def test_supports_checks_bare_repo(self):
+        self.assertTrue(supports_graph_integrity_checks(self.repo))
+
+    def test_supports_checks_non_bare_repo(self):
+        wt_path = os.path.join(self.tmpdir, "wt")
+        wt = Repo.init(wt_path, mkdir=True)
+        self.addCleanup(wt.close)
+        self.assertFalse(supports_graph_integrity_checks(wt))
+
+    def test_supports_checks_replace_ref(self):
+        self.assertTrue(supports_graph_integrity_checks(self.repo))
+        replace_ref = b"refs/replace/" + self.commit.id
+        self.repo.refs[replace_ref] = self.commit.id
+        self.assertFalse(supports_graph_integrity_checks(self.repo))
+
+    def test_supports_checks_alternates(self):
+        self.assertTrue(supports_graph_integrity_checks(self.repo))
+        alternate = os.path.join(self.tmpdir, "alternate")
+        os.mkdir(alternate)
+        self.repo.object_store.add_alternate_path(alternate)
+        self.assertFalse(supports_graph_integrity_checks(self.repo))
+
+    def test_intact_graph(self):
+        self.assertEqual([], check_graph_integrity(self.repo))
+
+    def test_missing_parent_reported_for_non_shallow_commit(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        errors = check_graph_integrity(self.repo)
+        self.assertEqual(1, len(errors))
+        source, error = errors[0]
+        self.assertEqual(bytes.fromhex(child.id.decode("ascii")), source)
+        self.assertIsInstance(error, GraphIntegrityError)
+        self.assertEqual(bytes.fromhex(child.id.decode("ascii")), error.source)
+        self.assertEqual(missing_parent, error.target)
+        self.assertIsInstance(error.source, bytes)
+        self.assertIsInstance(error.target, bytes)
+
+    def test_missing_parent_hidden_by_shallow_boundary(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        self.repo.update_shallow({child.id}, None)
+        self.assertEqual([], check_graph_integrity(self.repo))
+
+    def test_shallow_and_non_shallow_edges_to_same_missing_object(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        shallow_child = _make_commit(
+            self.repo, self.tree, parents=[missing_parent]
+        )
+        other_child = _make_commit(
+            self.repo, self.tree, parents=[missing_parent], message=b"other"
+        )
+        self.repo.refs[b"refs/heads/main"] = shallow_child.id
+        self.repo.refs[b"refs/heads/other"] = other_child.id
+        self.repo.update_shallow({shallow_child.id}, None)
+        errors = check_graph_integrity(self.repo)
+        self.assertEqual(1, len(errors))
+        source, error = errors[0]
+        self.assertEqual(bytes.fromhex(other_child.id.decode("ascii")), source)
+        self.assertEqual(missing_parent, error.target)
+
+    def test_missing_tree_edge_never_hidden(self):
+        missing_tree = bytes.fromhex("22" * 20)
+        broken = Commit()
+        broken.tree = missing_tree.hex().encode("ascii")
+        broken.parents = []
+        broken.author = broken.committer = b"Test User <test@example.com>"
+        broken.commit_time = broken.author_time = 1234567890
+        broken.commit_timezone = broken.author_timezone = 0
+        broken.message = b"broken"
+        self.repo.object_store.add_object(broken)
+        self.repo.refs[b"refs/heads/broken"] = broken.id
+        self.repo.update_shallow({broken.id}, None)
+        errors = check_graph_integrity(self.repo)
+        self.assertEqual(1, len(errors))
+        source, error = errors[0]
+        self.assertEqual(bytes.fromhex(broken.id.decode("ascii")), source)
+        self.assertEqual(missing_tree, error.target)
+
+    def test_missing_tree_entry_reported_and_gitlink_skipped(self):
+        missing_blob = bytes.fromhex("33" * 20)
+        submodule = bytes.fromhex("44" * 20)
+        tree = Tree()
+        tree.add(b"missing", 0o100644, missing_blob.hex().encode("ascii"))
+        tree.add(b"submodule", 0o160000, submodule.hex().encode("ascii"))
+        self.repo.object_store.add_object(tree)
+        commit = _make_commit(self.repo, tree)
+        self.repo.refs[b"refs/heads/gitlinks"] = commit.id
+        errors = check_graph_integrity(self.repo)
+        self.assertEqual(1, len(errors))
+        source, error = errors[0]
+        self.assertEqual(bytes.fromhex(tree.id.decode("ascii")), source)
+        self.assertEqual(missing_blob, error.target)
+
+    def test_missing_tag_target_reported(self):
+        missing_target = bytes.fromhex("55" * 20)
+        tag = Tag()
+        tag.name = b"v1"
+        tag.message = b"message"
+        tag.tag_time = 1234567890
+        tag.tag_timezone = 0
+        tag.tagger = b"Test User <test@example.com>"
+        tag.object = (Commit, missing_target.hex().encode("ascii"))
+        self.repo.object_store.add_object(tag)
+        self.repo.refs[b"refs/tags/v1"] = tag.id
+        errors = check_graph_integrity(self.repo)
+        self.assertEqual(1, len(errors))
+        source, error = errors[0]
+        self.assertEqual(bytes.fromhex(tag.id.decode("ascii")), source)
+        self.assertEqual(missing_target, error.target)
+
+    def test_dangling_ref_reports_refname_as_source(self):
+        missing = bytes.fromhex("66" * 20)
+        self.repo.refs[b"refs/heads/dangling"] = missing.hex().encode("ascii")
+        errors = check_graph_integrity(self.repo)
+        self.assertEqual(1, len(errors))
+        source, error = errors[0]
+        self.assertEqual(b"refs/heads/dangling", source)
+        self.assertEqual(b"refs/heads/dangling", error.source)
+        self.assertEqual(missing, error.target)
+
+    def test_assert_graph_intact_raises_first_error(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        with self.assertRaises(GraphIntegrityError) as cm:
+            assert_graph_intact(self.repo)
+        self.assertEqual(bytes.fromhex(child.id.decode("ascii")), cm.exception.source)
+        self.assertEqual(missing_parent, cm.exception.target)
+
+    def test_gc_rejects_broken_graph(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        refs_before = sorted(self.repo.refs.allkeys())
+        shallow_before = self.repo.get_shallow()
+        objects_before = sorted(self.repo.object_store)
+        with self.assertRaises(GraphIntegrityError):
+            garbage_collect(self.repo, prune=True, grace_period=None)
+        self.assertEqual(refs_before, sorted(self.repo.refs.allkeys()))
+        self.assertEqual(shallow_before, self.repo.get_shallow())
+        self.assertEqual(objects_before, sorted(self.repo.object_store))
+
+    def test_gc_rejects_broken_graph_in_dry_run(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        with self.assertRaises(GraphIntegrityError):
+            garbage_collect(
+                self.repo, prune=True, grace_period=None, dry_run=True
+            )
+
+    def test_gc_packing_references_reported_before_rejection(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        messages = []
+        with self.assertRaises(GraphIntegrityError):
+            garbage_collect(
+                self.repo,
+                prune=True,
+                grace_period=None,
+                progress=messages.append,
+            )
+        self.assertEqual(1, messages.count(PACKING_REFERENCES))
+
+    def test_gc_prune_false_ignores_broken_graph(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        stats = garbage_collect(self.repo, prune=False, grace_period=None)
+        self.assertIsInstance(stats, GCStats)
+
+    def test_gc_observes_shallow_update_done_in_callback(self):
+        parent = _make_commit(self.repo, self.tree)
+        child = _make_commit(self.repo, self.tree, parents=[parent.id])
+        self.repo.refs[b"refs/heads/shallow"] = child.id
+        self.repo.update_shallow({child.id}, None)
+        other = Repo(self.bare_path)
+        self.addCleanup(other.close)
+
+        def progress(msg):
+            if msg == PACKING_REFERENCES:
+                other.update_shallow(None, {child.id})
+
+        garbage_collect(
+            self.repo,
+            prune=True,
+            grace_period=None,
+            progress=progress,
+        )
+        self.assertNotIn(child.id, self.repo.get_shallow())
+        self.assertEqual([], check_graph_integrity(self.repo))
+
+    def test_gc_rejects_when_callback_exposes_missing_parent(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        self.repo.update_shallow({child.id}, None)
+        other = Repo(self.bare_path)
+        self.addCleanup(other.close)
+        refs_before = sorted(self.repo.refs.allkeys())
+        objects_before = sorted(self.repo.object_store)
+
+        def progress(msg):
+            if msg == PACKING_REFERENCES:
+                other.update_shallow(None, {child.id})
+
+        with self.assertRaises(GraphIntegrityError) as cm:
+            garbage_collect(
+                self.repo,
+                prune=True,
+                grace_period=None,
+                progress=progress,
+            )
+        self.assertEqual(bytes.fromhex(child.id.decode("ascii")), cm.exception.source)
+        self.assertEqual(missing_parent, cm.exception.target)
+        self.assertEqual(refs_before, sorted(self.repo.refs.allkeys()))
+        self.assertEqual(objects_before, sorted(self.repo.object_store))
+        # Only the other Repo's explicit unshallow changed the boundary.
+        self.assertNotIn(child.id, self.repo.get_shallow())
+
+    def test_gc_intact_graph_still_prunes(self):
+        unreachable = _make_blob(self.repo, b"unreachable")
+        stats = garbage_collect(
+            self.repo, prune=True, grace_period=None, progress=no_op_progress
+        )
+        self.assertIn(unreachable.id, stats.pruned_objects)
+
+    def test_find_missing_edges_accepts_raw_shallow_ids(self):
+        missing_parent = bytes.fromhex("11" * 20)
+        child = _make_commit(self.repo, self.tree, parents=[missing_parent])
+        self.repo.refs[b"refs/heads/main"] = child.id
+        errors = find_missing_edges(
+            self.repo.object_store,
+            self.repo.get_refs(),
+            {bytes.fromhex(child.id.decode("ascii"))},
+        )
+        self.assertEqual([], errors)
+
+
 class AutoGCTestCase(TestCase):
     """Tests for auto GC functionality."""
 
@@ -776,3 +1067,28 @@ class AutoGCTestCase(TestCase):
             self.assertTrue(result)
             # gc.log should be removed after successful GC
             self.assertFalse(os.path.exists(gc_log_path))
+
+    def test_maybe_auto_gc_graph_integrity_error_not_propagated(self):
+        """Auto GC records a broken graph in gc.log instead of raising."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "bare.git")
+            r = Repo.init_bare(path, mkdir=True)
+            config = ConfigDict()
+            config.set(b"gc", b"auto", b"1")  # Low threshold
+            blob = _make_blob(r, b"content")
+            tree = _make_tree(r, {b"file": (0o100644, blob.id)})
+            missing_parent = bytes.fromhex("11" * 20)
+            child = _make_commit(r, tree, parents=[missing_parent])
+            r.refs[b"refs/heads/main"] = child.id
+            refs_before = sorted(r.refs.allkeys())
+            objects_before = sorted(r.object_store)
+
+            # Auto GC must not propagate GraphIntegrityError.
+            result = maybe_auto_gc(r, config, progress=no_op_progress)
+            self.assertFalse(result)
+            # The broken graph is left untouched.
+            self.assertEqual(refs_before, sorted(r.refs.allkeys()))
+            self.assertEqual(objects_before, sorted(r.object_store))
+            gc_log_path = os.path.join(r.controldir(), "gc.log")
+            self.assertTrue(os.path.exists(gc_log_path))
+            r.close()

@@ -7,16 +7,27 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional
 
+from dulwich.errors import GraphIntegrityError
 from dulwich.object_store import (
     BaseObjectStore,
     DiskObjectStore,
 )
-from dulwich.objects import Commit, ObjectID, Tag, Tree
-from dulwich.refs import RefsContainer
+from dulwich.objects import (
+    Commit,
+    ObjectID,
+    S_ISGITLINK,
+    Tag,
+    Tree,
+    sha_to_hex,
+)
+from dulwich.refs import LOCAL_REPLACE_PREFIX, RefsContainer
 
 if TYPE_CHECKING:
     from .config import Config
     from .repo import BaseRepo, Repo
+
+
+PACKING_REFERENCES = "Packing references"
 
 
 DEFAULT_GC_AUTO = 6700
@@ -33,6 +44,181 @@ class GCStats:
     packs_after: int = 0
     loose_objects_before: int = 0
     loose_objects_after: int = 0
+
+
+def supports_graph_integrity_checks(repo: "BaseRepo") -> bool:
+    """Check whether graph integrity checks apply to this repository.
+
+    The checks are only defined for local, bare SHA-1 repositories on
+    disk that do not use replacement references or alternate object
+    stores. Objects are assumed to be readable; unreadable objects are
+    outside the scope of these checks.
+
+    Args:
+      repo: Repository to inspect
+
+    Returns:
+      True if the graph integrity machinery applies to this repository
+    """
+    if not getattr(repo, "bare", False):
+        return False
+    object_store = getattr(repo, "object_store", None)
+    if not isinstance(object_store, DiskObjectStore):
+        return False
+    if object_store.alternates:
+        return False
+    try:
+        refs = repo.get_refs()
+    except AttributeError:
+        return False
+    if any(ref.startswith(LOCAL_REPLACE_PREFIX) for ref in refs):
+        return False
+    # Dulwich only implements the SHA-1 object format, so no further
+    # object format check is needed.
+    return True
+
+
+def _hex_id(sha: ObjectID) -> ObjectID:
+    """Normalize a 20 byte raw or 40 byte hex object ID to a 40 byte hex ID."""
+    return sha if len(sha) == 40 else sha_to_hex(sha)
+
+
+def _raw_id(sha: ObjectID) -> ObjectID:
+    """Normalize a 40 byte hex or 20 byte object ID to a 20 byte raw ID."""
+    return bytes.fromhex(sha.decode("ascii")) if len(sha) == 40 else sha
+
+
+def find_missing_edges(
+    object_store: BaseObjectStore,
+    refs: "dict[bytes, bytes]",
+    shallow: set[ObjectID],
+) -> list[tuple[bytes, GraphIntegrityError]]:
+    """Walk the object graph and find edges pointing at missing objects.
+
+    Traversal starts at the objects referenced by ``refs`` and follows
+    commit tree and parent edges, tree entries and annotated tag target
+    edges. Submodule (gitlink) tree entries are skipped. A parent edge
+    is only ignored when its source commit is listed in ``shallow`` and
+    the parent object is missing; the same missing object reached from
+    a non-shallow commit is still reported.
+
+    Args:
+      object_store: Object store to search
+      refs: Mapping of reference names to the object IDs they point at
+      shallow: Set of shallow commit IDs (raw 20 byte IDs or hex IDs)
+
+    Returns:
+      A list of ``(source, GraphIntegrityError)`` tuples, one per
+      missing edge. ``source`` is the reference name for a dangling
+      reference, otherwise the 20 byte ID of the edge's starting
+      object.
+    """
+    # get_shallow() historically returns hex IDs; normalise to hex.
+    shallow_hex = {_hex_id(sha) for sha in shallow}
+    errors: list[tuple[bytes, GraphIntegrityError]] = []
+    visited: set[ObjectID] = set()
+    pending: collections.deque[ObjectID] = collections.deque()
+
+    for refname, target in refs.items():
+        target_hex = _hex_id(target)
+        if target_hex in visited:
+            continue
+        visited.add(target_hex)
+        if target_hex not in object_store:
+            errors.append(
+                (refname, GraphIntegrityError(refname, _raw_id(target_hex)))
+            )
+            continue
+        pending.append(target_hex)
+
+    while pending:
+        hexsha = pending.popleft()
+        obj = object_store[hexsha]
+        # 20 byte object ID, matching GraphIntegrityError.target.
+        source_id = _raw_id(obj.id)
+
+        if isinstance(obj, Commit):
+            tree_hex = _hex_id(obj.tree)
+            if tree_hex not in object_store:
+                errors.append(
+                    (source_id, GraphIntegrityError(source_id, _raw_id(tree_hex)))
+                )
+            elif tree_hex not in visited:
+                visited.add(tree_hex)
+                pending.append(tree_hex)
+            for parent in obj.parents:
+                parent_hex = _hex_id(parent)
+                if parent_hex in object_store:
+                    if parent_hex not in visited:
+                        visited.add(parent_hex)
+                        pending.append(parent_hex)
+                elif obj.id in shallow_hex:
+                    # Missing parent behind the shallow boundary: expected.
+                    continue
+                else:
+                    errors.append(
+                        (source_id,
+                         GraphIntegrityError(source_id, _raw_id(parent_hex)))
+                    )
+        elif isinstance(obj, Tree):
+            for entry in obj.items():
+                assert entry.sha is not None
+                if S_ISGITLINK(entry.mode):
+                    # Submodule gitlinks point at objects in another
+                    # repository and are not part of this object graph.
+                    continue
+                entry_hex = _hex_id(entry.sha)
+                if entry_hex not in object_store:
+                    errors.append(
+                        (source_id,
+                         GraphIntegrityError(source_id, _raw_id(entry_hex)))
+                    )
+                elif entry_hex not in visited:
+                    visited.add(entry_hex)
+                    pending.append(entry_hex)
+        elif isinstance(obj, Tag):
+            target_hex = _hex_id(obj.object[1])
+            if target_hex not in object_store:
+                errors.append(
+                    (source_id,
+                     GraphIntegrityError(source_id, _raw_id(target_hex)))
+                )
+            elif target_hex not in visited:
+                visited.add(target_hex)
+                pending.append(target_hex)
+
+    return errors
+
+
+def check_graph_integrity(repo: "BaseRepo") -> list[tuple[bytes, GraphIntegrityError]]:
+    """Check the reachable object graph of a repository for missing edges.
+
+    Args:
+      repo: Repository to check
+
+    Returns:
+      A list of ``(source, GraphIntegrityError)`` tuples, one per
+      missing edge found from the current references and shallow
+      boundary.
+    """
+    return find_missing_edges(
+        repo.object_store, repo.get_refs(), repo.get_shallow()
+    )
+
+
+def assert_graph_intact(repo: "BaseRepo") -> None:
+    """Raise if the reachable object graph contains a missing edge.
+
+    Args:
+      repo: Repository to check
+
+    Raises:
+      GraphIntegrityError: If any reachable edge points at a missing
+        object that is not hidden by the shallow boundary
+    """
+    errors = check_graph_integrity(repo)
+    if errors:
+        raise errors[0][1]
 
 
 def find_reachable_objects(
@@ -233,6 +419,7 @@ def garbage_collect(
 
     object_store = repo.object_store
     refs_container = repo.refs
+    integrity_checked = supports_graph_integrity_checks(repo)
 
     # Count initial state
     stats.packs_before = len(list(object_store.packs))
@@ -272,9 +459,22 @@ def garbage_collect(
 
         stats.pruned_objects = unreachable_to_prune
 
-    # Pack refs
+    # Pack refs. This callback is the synchronization point at which a
+    # concurrent Repo on the same repository may move the shallow
+    # boundary (via update_shallow). The stage is reported even when the
+    # run is subsequently rejected.
     if progress:
-        progress("Packing references")
+        progress(PACKING_REFERENCES)
+
+    # Integrity gate: only pruning runs can damage a broken graph, so
+    # prune=False keeps its historical behaviour. This runs after the
+    # barrier above and before any write, so shallow updates completed
+    # before the callback returned are taken into account, and a
+    # rejection leaves refs, the shallow boundary and object files
+    # untouched (also with dry_run=True).
+    if integrity_checked and prune:
+        assert_graph_intact(repo)
+
     if not dry_run:
         repo.refs.pack_refs()
 
@@ -436,7 +636,7 @@ def maybe_auto_gc(
                 pass
 
         return True
-    except OSError as e:
+    except (OSError, GraphIntegrityError) as e:
         # Write error to gc.log
         with open(gc_log_path, "wb") as f:
             f.write(f"Auto GC failed: {e}\n".encode())

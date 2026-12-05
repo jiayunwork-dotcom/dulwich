@@ -8,6 +8,22 @@
    them through report-status and only runs post-receive for refs that
    actually moved.
 
+ * Share one shallow boundary between ``porcelain.fsck`` and garbage
+   collection. For local bare SHA-1 repositories without replacement
+   references or alternate object stores, ``fsck`` now walks the graph
+   reachable from ``repo.get_refs()`` (commit tree and parent edges,
+   tree entries and annotated tag targets, skipping submodules) and
+   reports every edge to a missing object as a
+   ``dulwich.errors.GraphIntegrityError``, except a missing parent edge
+   whose source commit is in ``repo.get_shallow()``.
+   ``porcelain.gc(prune=True)`` and
+   ``dulwich.gc.garbage_collect(prune=True)``, including dry runs,
+   raise instead of modifying a repository with such a broken graph;
+   ``prune=False`` keeps its previous behaviour. The
+   ``"Packing references"`` progress stage remains a synchronization
+   point at which a concurrent ``Repo`` may update the shallow
+   boundary through ``update_shallow``.
+
 024.10	2025-11-10
 
  * Fix compatibility with python 3.9. (Jelmer Vernooĳ, #1991)
