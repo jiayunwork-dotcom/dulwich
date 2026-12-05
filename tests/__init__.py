@@ -180,6 +180,7 @@ def self_test_suite() -> unittest.TestSuite:
         "reflog",
         "refs",
         "reftable",
+        "receive_review",
         "repository",
         "server",
         "sparse_patterns",

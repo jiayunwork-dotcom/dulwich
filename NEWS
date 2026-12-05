@@ -1,3 +1,13 @@
+ UNRELEASED
+
+ * Add server-side commit review for protected branches.
+   ``BaseRepo.set_receive_commit_review`` maps ref names to
+   ``approve(ref, commit)`` callbacks and ``BaseRepo.update_received_ref``
+   applies a single received update, returning ``b"ok"``, ``b"stale-ref"``
+   or ``b"review-denied"``. receive-pack enforces the same rules, reports
+   them through report-status and only runs post-receive for refs that
+   actually moved.
+
 024.10	2025-11-10
 
  * Fix compatibility with python 3.9. (Jelmer Vernooĳ, #1991)

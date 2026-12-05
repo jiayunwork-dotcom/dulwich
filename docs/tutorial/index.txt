@@ -13,6 +13,7 @@ Tutorial
    repo
    object-store
    remote
+   receive-review
    tag
    porcelain
    conclusion

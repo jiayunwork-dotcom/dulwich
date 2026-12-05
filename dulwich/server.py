@@ -196,6 +196,28 @@ class BackendRepo(TypingProtocol):
         """
         raise NotImplementedError
 
+    def get_receive_commit_reviewers(
+        self,
+    ) -> Mapping[bytes, Callable[[bytes, Commit], bool]]:
+        """Return the configured per-ref receive commit review callbacks.
+
+        Returns: Mapping of ref name to ``approve(ref, commit)`` callbacks
+        """
+        return {}
+
+    def update_received_ref(
+        self, ref: bytes, old: ObjectID, new: ObjectID
+    ) -> bytes:
+        """Apply a single received ref update with the repository's rules.
+
+        Args:
+          ref: Ref name to update
+          old: Advertised old SHA (ZERO_SHA if the ref does not exist)
+          new: Requested new SHA (ZERO_SHA to delete the ref)
+        Returns: b"ok", b"stale-ref" or b"review-denied"
+        """
+        raise NotImplementedError
+
 
 class DictBackend(Backend):
     """Trivial backend that looks up Git repositories in a dictionary."""
@@ -1323,17 +1345,46 @@ class ReceivePackHandler(PackHandler):
             try:
                 recv = getattr(self.proto, "recv", None)
                 self.repo.object_store.add_thin_pack(self.proto.read, recv)  # type: ignore[attr-defined]
+                unpack_ok = True
                 yield (b"unpack", b"ok")
             except all_exceptions as e:
+                unpack_ok = False
                 yield (b"unpack", str(e).replace("\n", "").encode("utf-8"))
                 # The pack may still have been moved in, but it may contain
                 # broken objects. We trust a later GC to clean it up.
         else:
             # The git protocol want to find a status entry related to unpack
             # process even if no pack data has been sent.
+            unpack_ok = True
             yield (b"unpack", b"ok")
 
+        reviewers = getattr(
+            self.repo, "get_receive_commit_reviewers", lambda: {}
+        )()
+        can_review = hasattr(self.repo, "update_received_ref")
+
         for oldsha, sha, ref in refs:
+            if not unpack_ok and ref in reviewers:
+                # The new objects never made it into the store: leave the
+                # protected ref where it was and report the failure instead of
+                # touching it.
+                yield (ref, b"review-denied")
+                continue
+
+            if can_review and ref in reviewers:
+                # Protected ref: the repository enforces review, rewinds and
+                # deletes itself.
+                try:
+                    ref_status = self.repo.update_received_ref(
+                        ref, oldsha, sha
+                    )
+                except Exception as e:
+                    ref_status = b"review-denied: " + str(e).replace(
+                        "\n", ""
+                    ).encode("utf-8")
+                yield (ref, ref_status)
+                continue
+
             ref_status = b"ok"
             try:
                 if sha == ZERO_SHA:
@@ -1386,11 +1437,14 @@ class ReceivePackHandler(PackHandler):
         write(None)  # type: ignore
         flush()
 
-    def _on_post_receive(self, client_refs: dict[bytes, tuple[bytes, bytes]]) -> None:
+    def _on_post_receive(
+        self, client_refs: Sequence[tuple[bytes, bytes, bytes]]
+    ) -> None:
         """Run post-receive hook.
 
         Args:
-            client_refs: Dictionary of ref changes from client
+            client_refs: List of (old_sha, new_sha, ref_name) tuples for the
+                references that actually moved
         """
         hook = self.repo.hooks.get("post-receive", None)  # type: ignore[attr-defined]
         if not hook:
@@ -1445,7 +1499,14 @@ class ReceivePackHandler(PackHandler):
         # backend can now deal with this refs and read a pack using self.read
         status = list(self._apply_pack(client_refs))
 
-        self._on_post_receive(client_refs)  # type: ignore[arg-type]
+        # post-receive only sees the refs that actually moved: filter out the
+        # unpack entry and every ref whose update was rejected.
+        moved_refs = [
+            (oldsha, newsha, ref)
+            for oldsha, newsha, ref in client_refs
+            if any(name == ref and msg == b"ok" for name, msg in status)
+        ]
+        self._on_post_receive(moved_refs)  # type: ignore[arg-type]
 
         # when we have read all the pack from the client, send a status report
         # if the client asked for it

@@ -52,7 +52,7 @@ from dulwich.server import (
     serve_command,
     update_server_info,
 )
-from dulwich.tests.utils import make_commit, make_tag
+from dulwich.tests.utils import build_commit_graph, make_commit, make_tag
 
 from . import TestCase
 
@@ -82,6 +82,9 @@ class TestProto:
                 return None
         else:
             raise HangupException
+
+    def read(self, size):
+        raise HangupException("no pack data configured")
 
     def write_sideband(self, band, data) -> None:
         self._received[band].append(data)
@@ -358,6 +361,203 @@ class ReceivePackHandlerTestCase(TestCase):
         self.assertEqual(status[0][1], b"ok")
         self.assertEqual(status[1][0], b"refs/heads/fake-branch")
         self.assertEqual(status[1][1], b"ok")
+
+
+class FakeHook:
+    """Hook stand-in recording the ref lists it was executed with."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[tuple[bytes, bytes, bytes]]] = []
+
+    def execute(self, client_refs):
+        self.calls.append(list(client_refs))
+        return None
+
+
+class ReceivePackReviewTestCase(TestCase):
+    """receive-pack goes through the repository's review rules."""
+
+    RELEASE = b"refs/heads/release"
+    MASTER = b"refs/heads/master"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._repo = MemoryRepo()
+        # 1--2--3--4 linear history
+        self.commits = build_commit_graph(
+            self._repo.object_store, [[1], [2, 1], [3, 2], [4, 3]]
+        )
+        self.c1, self.c2, self.c3, self.c4 = self.commits
+        self._repo.refs.add_if_new(self.RELEASE, self.c2.id)
+        self.post_receive = FakeHook()
+        self._repo.hooks["post-receive"] = self.post_receive
+        backend = DictBackend({b"/": self._repo})
+        self._handler = ReceivePackHandler(
+            backend, [b"/", b"host=lolcathost"], TestProto()
+        )
+        self.approved: list[bytes] = []
+
+        def approve(ref, commit):
+            self.approved.append(commit.id)
+            return True
+
+        self.approve = approve
+        self._repo.set_receive_commit_review({self.RELEASE: approve})
+        # The objects used below already live in the memory store, so
+        # simulate a successful unpack without parsing pack bytes. The
+        # dedicated unpack-failure test swaps this for a failing reader.
+        self._repo.object_store.add_thin_pack = lambda read, recv: None
+
+    def _fail_read(self, size: int) -> bytes:
+        raise IOError("broken pack stream")
+
+    def test_approved_fast_forward(self) -> None:
+        update_refs = [[self.c2.id, self.c4.id, self.RELEASE]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual((b"unpack", b"ok"), status[0])
+        self.assertEqual((self.RELEASE, b"ok"), status[1])
+        self.assertEqual(self.c4.id, self._repo.refs.read_ref(self.RELEASE))
+        # Only the commits not reachable from the old head were reviewed.
+        self.assertEqual([self.c3.id, self.c4.id], sorted(self.approved))
+
+    def test_denied_update_keeps_ref_and_reports_ng(self) -> None:
+        def deny(ref, commit):
+            return commit.id != self.c3.id
+
+        self._repo.set_receive_commit_review({self.RELEASE: deny})
+        update_refs = [[self.c2.id, self.c4.id, self.RELEASE]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual((self.RELEASE, b"review-denied"), status[1])
+        self.assertEqual(self.c2.id, self._repo.refs.read_ref(self.RELEASE))
+        # The objects that already came in stay in the store.
+        self.assertIn(self.c4.id, self._repo.object_store)
+
+    def test_rewind_rejected(self) -> None:
+        update_refs = [[self.c2.id, self.c1.id, self.RELEASE]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual((self.RELEASE, b"review-denied"), status[1])
+        self.assertEqual(self.c2.id, self._repo.refs.read_ref(self.RELEASE))
+
+    def test_delete_of_protected_ref_rejected(self) -> None:
+        self._handler.set_client_capabilities([b"delete-refs"])
+        update_refs = [[self.c2.id, ZERO_SHA, self.RELEASE]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual((self.RELEASE, b"review-denied"), status[1])
+        self.assertEqual(self.c2.id, self._repo.refs.read_ref(self.RELEASE))
+
+    def test_stale_ref(self) -> None:
+        update_refs = [[self.c3.id, self.c4.id, self.RELEASE]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual((self.RELEASE, b"stale-ref"), status[1])
+        self.assertEqual(self.c2.id, self._repo.refs.read_ref(self.RELEASE))
+
+    def test_unprotected_ref_is_unaffected(self) -> None:
+        update_refs = [[ZERO_SHA, self.c3.id, self.MASTER]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual((self.MASTER, b"ok"), status[1])
+        self.assertEqual(self.c3.id, self._repo.refs.read_ref(self.MASTER))
+        self.assertEqual([], self.approved)
+
+    def test_disabled_review_falls_back_to_plain_behavior(self) -> None:
+        self._repo.set_receive_commit_review({})
+        update_refs = [[self.c2.id, self.c1.id, self.RELEASE]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual((self.RELEASE, b"ok"), status[1])
+        self.assertEqual(self.c1.id, self._repo.refs.read_ref(self.RELEASE))
+
+    def test_unpack_failure_keeps_protected_ref_in_place(self) -> None:
+        # Restore the real implementation and make the pack stream fail.
+        del self._repo.object_store.add_thin_pack
+        self._handler.proto.read = self._fail_read
+        update_refs = [[self.c2.id, self.c4.id, self.RELEASE]]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual(b"unpack", status[0][0])
+        self.assertNotEqual(b"ok", status[0][1])
+        self.assertEqual((self.RELEASE, b"review-denied"), status[1])
+        self.assertEqual(self.c2.id, self._repo.refs.read_ref(self.RELEASE))
+
+    def test_post_receive_only_gets_moved_refs(self) -> None:
+        other = b"refs/heads/other"
+
+        def deny(ref, commit):
+            return False
+
+        self._repo.set_receive_commit_review({self.RELEASE: deny})
+        update_refs = [
+            [self.c2.id, self.c4.id, self.RELEASE],
+            [ZERO_SHA, self.c3.id, other],
+        ]
+        status = list(self._handler._apply_pack(update_refs))
+        self.assertEqual(
+            b"review-denied", dict(status)[self.RELEASE]
+        )
+        self.assertEqual(b"ok", dict(status)[other])
+
+        moved = [
+            (oldsha, newsha, ref)
+            for oldsha, newsha, ref in update_refs
+            if any(name == ref and msg == b"ok" for name, msg in status)
+        ]
+        self._handler._on_post_receive(moved)
+        self.assertEqual(
+            [[(ZERO_SHA, self.c3.id, other)]], self.post_receive.calls
+        )
+
+    def test_report_status_maps_results_to_ok_and_ng(self) -> None:
+        def deny(ref, commit):
+            return False
+
+        self._repo.set_receive_commit_review({self.RELEASE: deny})
+        update_refs = [
+            [self.c2.id, self.c4.id, self.RELEASE],
+            [ZERO_SHA, self.c3.id, self.MASTER],
+        ]
+        self._handler.set_client_capabilities([b"report-status"])
+        status = list(self._handler._apply_pack(update_refs))
+        self._handler._report_status(status)
+        packets = []
+        while self._handler.proto._received[0]:
+            packets.append(self._handler.proto.get_received_line(0))
+        joined = b"".join(p for p in packets if p is not None)
+        self.assertIn(b"unpack ok\n", joined)
+        self.assertIn(b"ok " + self.MASTER + b"\n", joined)
+        self.assertIn(
+            b"ng " + self.RELEASE + b" review-denied\n", joined
+        )
+
+    def test_handle_filters_post_receive_and_reports_status(self) -> None:
+        def deny(ref, commit):
+            return False
+
+        self._repo.set_receive_commit_review({self.RELEASE: deny})
+        other = b"refs/heads/other"
+        # First pkt line carries the report-status capability; TestProto
+        # re-adds the trailing newline that split() tolerates.
+        self._handler.proto.set_output(
+            [
+                b"%s %s %s\x00report-status"
+                % (self.c2.id, self.c4.id, self.RELEASE),
+                b"%s %s %s" % (ZERO_SHA, self.c3.id, other),
+                None,
+            ]
+        )
+        self._handler.handle()
+
+        # Only the unprotected branch actually moved and reaches the hook.
+        self.assertEqual(
+            [[(ZERO_SHA, self.c3.id, other)]], self.post_receive.calls
+        )
+        # The protected branch kept its old head.
+        self.assertEqual(self.c2.id, self._repo.refs.read_ref(self.RELEASE))
+        self.assertEqual(self.c3.id, self._repo.refs.read_ref(other))
+        # report-status was requested and contains both an ok and an ng.
+        sent = b"".join(
+            p for p in self._handler.proto._received[0] if p is not None
+        )
+        self.assertIn(b"ok " + other + b"\n", sent)
+        self.assertIn(
+            b"ng " + self.RELEASE + b" review-denied\n", sent
+        )
 
 
 class ProtocolGraphWalkerEmptyTestCase(TestCase):

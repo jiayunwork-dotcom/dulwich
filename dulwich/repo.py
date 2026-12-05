@@ -74,6 +74,7 @@ from .errors import (
     RefFormatError,
 )
 from .file import GitFile
+from .graph import can_fast_forward
 from .hooks import (
     CommitMsgShellHook,
     Hook,
@@ -98,6 +99,7 @@ from .objects import (
     ShaFile,
     Tag,
     Tree,
+    ZERO_SHA,
     check_hexsha,
     valid_hexsha,
 )
@@ -147,6 +149,16 @@ BASE_DIRECTORIES = [
 ]
 
 DEFAULT_BRANCH = b"master"
+
+#: Callback used to decide whether an incoming commit may be accepted.
+#: It receives the ref name and the ``Commit`` object and returns True when
+#: the commit is approved.
+ReceiveCommitReviewCallback = Callable[[bytes, Commit], bool]
+
+#: Result returned by :meth:`BaseRepo.update_received_ref`.
+#: b"ok": the ref was updated; b"stale-ref": the ref no longer matches the
+#: advertised old value; b"review-denied": the update was rejected.
+ReceiveRefStatus = bytes
 
 
 class InvalidUserIdentity(Exception):
@@ -426,6 +438,9 @@ class BaseRepo:
 
         self._graftpoints: dict[bytes, list[bytes]] = {}
         self.hooks: dict[str, Hook] = {}
+        self._receive_commit_reviewers: dict[
+            bytes, ReceiveCommitReviewCallback
+        ] = {}
 
     def _determine_file_mode(self) -> bool:
         """Probe the file-system to determine whether permissions can be trusted.
@@ -734,6 +749,195 @@ class BaseRepo:
         """Return the SHA1 pointed at by HEAD."""
         # TODO: move this method to WorkTree
         return self.refs[b"HEAD"]
+
+    def set_receive_commit_review(
+        self, reviewers: Mapping[bytes, "ReceiveCommitReviewCallback"]
+    ) -> None:
+        """Configure per-ref commit review for received updates.
+
+        Each mapping entry pairs a fully qualified ref name (e.g.
+        ``b"refs/heads/release"``) with an ``approve(ref, commit)`` callback.
+        When an update to such a ref is received, every commit newly reachable
+        from the requested new head is presented to the callback, and the
+        update is only applied if the callback returns a true value for each
+        of them. Pass an empty mapping to disable review again.
+
+        The mapping is copied, so later mutations by the caller do not affect
+        the configuration of an in-progress receive operation.
+
+        Args:
+          reviewers: Mapping of ref name to review callback
+        """
+        self._receive_commit_reviewers = dict(reviewers)
+
+    def get_receive_commit_reviewers(
+        self,
+    ) -> dict[bytes, "ReceiveCommitReviewCallback"]:
+        """Return a copy of the configured receive commit review callbacks.
+
+        Returns: Mapping of ref name to review callback
+        """
+        return dict(self._receive_commit_reviewers)
+
+    def _iter_newly_reachable_commits(
+        self, new_sha: ObjectID, old_sha: Optional[ObjectID]
+    ) -> Iterator[Commit]:
+        """Yield commits reachable from new_sha but not from old_sha.
+
+        Traversal follows all parent edges. If old_sha is None (the ref does
+        not exist yet) nothing is subtracted. A missing object or an object
+        that is not a commit raises KeyError/NotCommitError, which the caller
+        turns into a rejected update.
+
+        Args:
+          new_sha: SHA of the requested new head
+          old_sha: SHA of the current head, or None when creating the ref
+        """
+        visited: set[ObjectID] = set()
+        if old_sha is not None:
+            todo = [old_sha]
+            while todo:
+                sha = todo.pop()
+                if sha in visited:
+                    continue
+                visited.add(sha)
+                obj = self.object_store[sha]
+                if not isinstance(obj, Commit):
+                    raise NotCommitError(sha)
+                todo.extend(obj.parents)
+
+        stack = [new_sha]
+        while stack:
+            sha = stack.pop()
+            if sha in visited:
+                continue
+            visited.add(sha)
+            obj = self.object_store[sha]
+            if not isinstance(obj, Commit):
+                raise NotCommitError(sha)
+            yield obj
+            stack.extend(obj.parents)
+
+    def _review_received_update(
+        self,
+        ref: bytes,
+        old_sha: Optional[ObjectID],
+        new_sha: ObjectID,
+        reviewer: "ReceiveCommitReviewCallback",
+    ) -> bool:
+        """Run the review callback for every newly reachable commit.
+
+        A single update never asks twice about the same commit. A non
+        fast-forward update, a missing object, an object that is not a commit
+        or any exception raised by the callback all count as a denial.
+
+        Returns: True if the update is a fast-forward and every newly
+        reachable commit was approved
+        """
+        if old_sha is not None:
+            try:
+                if not can_fast_forward(self, old_sha, new_sha):
+                    return False
+            except KeyError:
+                return False
+        asked: set[ObjectID] = set()
+        try:
+            for commit in self._iter_newly_reachable_commits(new_sha, old_sha):
+                if commit.id in asked:
+                    continue
+                asked.add(commit.id)
+                if not reviewer(ref, commit):
+                    return False
+        except (KeyError, NotCommitError):
+            return False
+        except Exception:
+            # A misbehaving callback must never be able to push a ref past
+            # review; treat any failure as a denial.
+            return False
+        return True
+
+    def update_received_ref(
+        self, ref: bytes, old: ObjectID, new: ObjectID
+    ) -> ReceiveRefStatus:
+        """Apply a single ref update received from a push.
+
+        ``old`` and ``new`` are 40-byte hex object IDs; the all-zero ID means
+        "the ref does not exist yet" for ``old`` and "delete the ref" for
+        ``new``.
+
+        Refs configured through :meth:`set_receive_commit_review` are
+        protected: they may only be created or fast-forwarded, deletes and
+        rewinds are refused, and every commit newly reachable from the new
+        head has to be approved by the configured callback. Objects that were
+        already present in the store, or already reachable from another ref,
+        are not exempt from review.
+
+        The review callback runs without holding any ref lock, so updates of
+        other refs can proceed while approval is pending; the final
+        compare-and-swap rechecks ``old``, so a late approval can never update
+        a ref that has moved in the meantime.
+
+        Args:
+          ref: Name of the ref to update
+          old: SHA the client believes the ref currently points at
+          new: SHA the client wants the ref to point at
+        Returns:
+          b"ok" when the update was applied, b"stale-ref" when the ref no
+          longer matches ``old`` and b"review-denied" for every other
+          rejection (missing objects, failed or raising review, rewinds,
+          deletes of protected refs)
+        """
+        if old == new:
+            # Nothing to do; still validate that the advertised state holds.
+            current = self.refs.read_ref(ref)
+            if (current if current is not None else ZERO_SHA) != old:
+                return b"stale-ref"
+            return b"ok"
+
+        current = self.refs.read_ref(ref)
+        current_hex = current if current is not None else ZERO_SHA
+        if current_hex != old:
+            return b"stale-ref"
+
+        def _current_matches_old() -> bool:
+            now = self.refs.read_ref(ref)
+            return (now if now is not None else ZERO_SHA) == old
+
+        existing = old != ZERO_SHA
+        reviewer = self._receive_commit_reviewers.get(ref)
+        if reviewer is None:
+            # Unprotected ref: keep the plain receive-pack behaviour.
+            if new == ZERO_SHA:
+                applied = self.refs.remove_if_equals(ref, old)
+            else:
+                applied = self.refs.set_if_equals(ref, old, new)
+            if applied:
+                return b"ok"
+            if not _current_matches_old():
+                return b"stale-ref"
+            return b"review-denied"
+
+        # Protected ref.
+        if new == ZERO_SHA:
+            # Deleting a protected ref is never allowed.
+            return b"review-denied"
+
+        if not self._review_received_update(
+            ref, old if existing else None, new, reviewer
+        ):
+            return b"review-denied"
+
+        # Re-check under the CAS: the callback may have taken a while and the
+        # ref could have moved concurrently.
+        if existing:
+            applied = self.refs.set_if_equals(ref, old, new)
+        else:
+            applied = self.refs.add_if_new(ref, new)
+        if applied:
+            return b"ok"
+        if not _current_matches_old():
+            return b"stale-ref"
+        return b"review-denied"
 
     def _get_object(self, sha: bytes, cls: type[T]) -> T:
         assert len(sha) in (20, 40)

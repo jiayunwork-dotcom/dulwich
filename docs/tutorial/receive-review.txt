@@ -1,0 +1,112 @@
+.. _tutorial-receive-review:
+
+============================
+Server-side commit approval
+============================
+
+When a repository receives pushes from several people, updates to a
+release branch can be gated behind an approval callback. Dulwich runs
+the same rules whether a ref is updated directly from Python or through
+the ``receive-pack`` smart protocol.
+
+Configuration
+=============
+
+Attach a mapping of fully qualified ref names to ``approve(ref, commit)``
+callbacks to the repository with
+:meth:`dulwich.repo.BaseRepo.set_receive_commit_review`::
+
+   from dulwich.repo import Repo
+
+   repo = Repo.init_bare("/srv/git/project.git")
+
+   def approve(ref, commit):
+       # Only commits carrying an "Acked-by:" trailer may enter release.
+       return b"Acked-by:" in commit.message
+
+   repo.set_receive_commit_review({b"refs/heads/release": approve})
+
+The callback receives the branch name and the
+:class:`dulwich.objects.Commit` object. It has to return a true value for
+every commit that is newly reachable from the pushed head. Passing an
+empty mapping disables review again::
+
+   repo.set_receive_commit_review({})
+
+What gets reviewed
+==================
+
+For a fast-forward, the commits reached from the new head along all
+parent edges are compared with the commits already reachable from the
+old head; only the difference is presented to the callback. When the
+branch is new there is no old history, so the whole pushed history is
+reviewed.
+
+Objects already present in the object store, or already reachable from
+another branch, are not exempt: every commit the update introduces to
+the protected branch still has to be approved. A single update never
+asks twice about the same commit, even if a merge makes it reachable
+through more than one parent path.
+
+Applying a single update
+========================
+
+:meth:`dulwich.repo.BaseRepo.update_received_ref` applies one received
+update. ``old`` and ``new`` are 40-byte hex object IDs; the all-zero ID
+(``dulwich.objects.ZERO_SHA``) means "the branch does not exist yet"
+when used as ``old`` and "delete the branch" when used as ``new``.
+
+   >>> from dulwich.objects import ZERO_SHA
+   >>> status = repo.update_received_ref(
+   ...     b"refs/heads/release", old_head, new_head)
+   >>> status
+   b'ok'
+
+The return value is one of:
+
+* ``b"ok"`` - the ref was updated;
+* ``b"stale-ref"`` - the ref no longer points at ``old``, i.e. somebody
+  else moved it first;
+* ``b"review-denied"`` - any other rejection: a missing object, a
+  callback that returned false or raised, a non-fast-forward rewind, or
+  an attempt to delete a protected branch.
+
+The approval callback runs without holding the ref lock, so pushes to
+other branches can finish while a decision is pending. Once the
+callback returns, the update is applied with a compare-and-swap that
+re-checks ``old``: a late approval can never overwrite a branch that
+moved in the meantime; that situation returns ``b"stale-ref"``.
+
+Branches that are not mentioned in the review mapping keep the ordinary
+receive-pack behaviour.
+
+receive-pack integration
+========================
+
+:class:`dulwich.server.ReceivePackHandler` routes updates to configured
+branches through the same :meth:`update_received_ref` call, so no extra
+server code is needed beyond attaching the mapping.
+
+* If unpacking the pack fails, protected branches are left untouched and
+  reported as ``ng <ref> review-denied``.
+* After a successful unpack, a rejected branch keeps the incoming
+  objects in the store but does not move; it is reported as
+  ``ng <ref> review-denied`` (or ``ng <ref> stale-ref``). Accepted
+  branches are reported as ``ok <ref>``.
+* The ``post-receive`` hook only receives the branches that actually
+  moved; rejected protected branches are not part of its input.
+
+A minimal custom backend therefore looks like::
+
+   from dulwich.server import FileSystemBackend, ReceivePackHandler
+
+   class ApprovedBackend(FileSystemBackend):
+       def open_repository(self, path):
+           repo = super().open_repository(path)
+           repo.set_receive_commit_review(
+               {b"refs/heads/release": approve})
+           return repo
+
+Only bare repositories with complete history and direct (non-symbolic)
+branch references are supported, and the review mapping is treated as
+fixed for the duration of a single push.
