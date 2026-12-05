@@ -104,6 +104,16 @@ from .objects import (
     valid_hexsha,
 )
 from .pack import generate_unpacked_objects
+from .pinning import (
+    compute_commit_closure,
+    create_pin,
+    gc_lock_for_controldir,
+    read_pin,
+    read_pinned_commits,
+    remove_pin,
+    validate_pin_label,
+    validate_pin_oid,
+)
 from .refs import (
     ANNOTATED_TAG_SUFFIX,  # noqa: F401
     LOCAL_TAG_PREFIX,  # noqa: F401
@@ -1644,6 +1654,121 @@ class Repo(BaseRepo):
         main working tree.
         """
         return self._commondir
+
+    def pin_commit(self, label: str, oid: bytes) -> None:
+        """Pin a commit so garbage collection preserves it and its ancestry.
+
+        While at least one pin covers an object, neither
+        ``dulwich.gc.prune_unreachable_objects`` nor
+        ``dulwich.porcelain.gc`` (including their dry-run reports) will
+        consider it for deletion, regardless of reachability from refs or
+        grace period.  The pin covers the commit, all of its ancestor
+        commits and every tree, subtree and blob referenced by those
+        commits.  Once the last pin covering an object has been removed
+        with ``unpin_commit()``, the normal reachability and grace period
+        rules apply again.
+
+        Pins are stored in the repository control directory, persist
+        across the repository being closed and reopened, and do not show
+        up in ``get_refs()``.  Only repositories without submodules,
+        shallow history and alternate object stores are supported.
+
+        Example:
+          Keep the tip of a deleted branch around for a forensic
+          investigation::
+
+            >>> oid = repo.refs[b"refs/heads/compromised-branch"]
+            >>> repo.pin_commit("forensics-ticket-123", oid)
+            >>> repo.pinned_commits()
+            {'forensics-ticket-123': b'...'}
+            >>> repo.unpin_commit("forensics-ticket-123")
+            True
+
+        Args:
+          label: Label for the pin; a string matching
+            ``[A-Za-z0-9_-]{1,64}``.
+          oid: Object id of the commit to pin, as 40 lowercase
+            hexadecimal characters (bytes).
+
+        Returns:
+          None, both when the pin is newly registered and when the label
+          was already registered for the same commit.
+
+        Raises:
+          ValueError: If label or oid are malformed, if the label is
+            already registered for a different commit, or if oid does not
+            name a commit.
+          KeyError: If oid - or any object it references, directly or
+            indirectly - is missing from the object store.  Nothing is
+            registered in that case.
+        """
+        validate_pin_label(label)
+        validate_pin_oid(oid)
+        controldir = self.commondir()
+        # Serialize with garbage collection: the closure check and the
+        # registration must be atomic with respect to object deletion, so
+        # that a successful registration always implies the objects exist
+        # and are protected from this point on.
+        with gc_lock_for_controldir(controldir):
+            validated = False
+            for _attempt in range(10):
+                existing = read_pin(controldir, label)
+                if existing is not None:
+                    if existing == oid:
+                        return None
+                    raise ValueError(
+                        "pin label {!r} is already registered for commit "
+                        "{}".format(label, existing.decode("ascii", "replace"))
+                    )
+                if not validated:
+                    # Raises ValueError if oid is not a commit and
+                    # KeyError if any object that needs to be preserved
+                    # is missing; on failure nothing is registered.
+                    compute_commit_closure(self.object_store, oid)
+                    validated = True
+                try:
+                    create_pin(controldir, label, oid)
+                except FileExistsError:
+                    # Lost a race with a concurrent registration; re-read.
+                    continue
+                return None
+            raise ValueError(
+                "could not register pin label {!r}".format(label)
+            )
+
+    def unpin_commit(self, label: str) -> bool:
+        """Remove a commit pin previously registered with pin_commit().
+
+        Only the registration is removed; no objects are deleted by this
+        call.  Objects that are no longer covered by any pin become
+        eligible for garbage collection under the normal rules
+        (reachability from refs and grace period).
+
+        Args:
+          label: Label of the pin to remove; a string matching
+            ``[A-Za-z0-9_-]{1,64}``.
+
+        Returns:
+          True if the label was registered and has been removed, False
+          if no such label was registered.
+
+        Raises:
+          ValueError: If the label is malformed.
+        """
+        validate_pin_label(label)
+        controldir = self.commondir()
+        with gc_lock_for_controldir(controldir):
+            return remove_pin(controldir, label)
+
+    def pinned_commits(self) -> dict[str, bytes]:
+        """Return the currently registered commit pins.
+
+        Returns:
+          A dict mapping each pin label (str) to the pinned commit's
+          object id (40 lowercase hex bytes).  The dict is a snapshot;
+          mutating it does not affect the repository.
+        """
+        return read_pinned_commits(self.commondir())
 
     def _determine_file_mode(self) -> bool:
         """Probe the file-system to determine whether permissions can be trusted.

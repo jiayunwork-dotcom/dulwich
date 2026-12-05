@@ -1,5 +1,13 @@
  UNRELEASED
 
+ * Add commit pinning to protect commits and everything they reference
+   from garbage collection without keeping a ref around:
+   ``Repo.pin_commit(label, oid)``, ``Repo.unpin_commit(label)`` and
+   ``Repo.pinned_commits()``. Pins are stored in the repository control
+   directory, survive the repository being closed and reopened, and are
+   honored by both ``dulwich.gc.prune_unreachable_objects`` and
+   ``dulwich.porcelain.gc``, including their dry-run reports.
+
  * Add server-side commit review for protected branches.
    ``BaseRepo.set_receive_commit_review`` maps ref names to
    ``approve(ref, commit)`` callbacks and ``BaseRepo.update_received_ref``

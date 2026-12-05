@@ -12,6 +12,11 @@ from dulwich.object_store import (
     DiskObjectStore,
 )
 from dulwich.objects import Commit, ObjectID, Tag, Tree
+from dulwich.pinning import (
+    controldir_for_object_store,
+    gc_lock_for_object_store,
+    read_pinned_commits,
+)
 from dulwich.refs import RefsContainer
 
 if TYPE_CHECKING:
@@ -69,6 +74,15 @@ def find_reachable_objects(
             continue
 
     # TODO: Add reflog support when reflog functionality is available
+
+    # Commits pinned with Repo.pin_commit() are preserved together with
+    # everything they reference; treat them as additional roots.
+    controldir = controldir_for_object_store(object_store)
+    if controldir is not None:
+        for pinned_oid in read_pinned_commits(controldir).values():
+            if pinned_oid not in reachable:
+                pending.append(pinned_oid)
+                reachable.add(pinned_oid)
 
     # Walk all reachable objects
     while pending:
@@ -157,52 +171,56 @@ def prune_unreachable_objects(
     Returns:
         Tuple of (set of pruned object SHAs, total bytes freed)
     """
-    unreachable = find_unreachable_objects(
-        object_store, refs_container, progress=progress
-    )
+    # Serialize with pin/unpin operations so that a pin registered while
+    # this runs is either fully visible to this run or validated against
+    # the object store state left behind by it.
+    with gc_lock_for_object_store(object_store):
+        unreachable = find_unreachable_objects(
+            object_store, refs_container, progress=progress
+        )
 
-    pruned = set()
-    bytes_freed = 0
+        pruned = set()
+        bytes_freed = 0
 
-    for sha in unreachable:
-        try:
-            obj = object_store[sha]
+        for sha in unreachable:
+            try:
+                obj = object_store[sha]
 
-            # Check grace period
-            if grace_period is not None:
-                try:
-                    mtime = object_store.get_object_mtime(sha)
-                    age = time.time() - mtime
-                    if age < grace_period:
-                        if progress:
-                            progress(
-                                f"Keeping {sha.decode('ascii', 'replace')} (age: {age:.0f}s < grace period: {grace_period}s)"
-                            )
+                # Check grace period
+                if grace_period is not None:
+                    try:
+                        mtime = object_store.get_object_mtime(sha)
+                        age = time.time() - mtime
+                        if age < grace_period:
+                            if progress:
+                                progress(
+                                    f"Keeping {sha.decode('ascii', 'replace')} (age: {age:.0f}s < grace period: {grace_period}s)"
+                                )
+                            continue
+                    except KeyError:
+                        # Object not found, skip it
                         continue
-                except KeyError:
-                    # Object not found, skip it
-                    continue
 
-            if progress:
-                progress(f"Pruning {sha.decode('ascii', 'replace')}")
+                if progress:
+                    progress(f"Pruning {sha.decode('ascii', 'replace')}")
 
-            # Calculate size before attempting deletion
-            obj_size = len(obj.as_raw_string())
+                # Calculate size before attempting deletion
+                obj_size = len(obj.as_raw_string())
 
-            if not dry_run:
-                object_store.delete_loose_object(sha)
+                if not dry_run:
+                    object_store.delete_loose_object(sha)
 
-            # Only count as pruned if we get here (deletion succeeded or dry run)
-            pruned.add(sha)
-            bytes_freed += obj_size
+                # Only count as pruned if we get here (deletion succeeded or dry run)
+                pruned.add(sha)
+                bytes_freed += obj_size
 
-        except KeyError:
-            # Object already gone
-            pass
-        except OSError as e:
-            # File system errors during deletion
-            if progress:
-                progress(f"Error pruning {sha.decode('ascii', 'replace')}: {e}")
+            except KeyError:
+                # Object already gone
+                pass
+            except OSError as e:
+                # File system errors during deletion
+                if progress:
+                    progress(f"Error pruning {sha.decode('ascii', 'replace')}: {e}")
     return pruned, bytes_freed
 
 
@@ -229,87 +247,92 @@ def garbage_collect(
     Returns:
         GCStats object with garbage collection statistics
     """
-    stats = GCStats()
+    # Serialize with pin/unpin operations (and with any concurrent GC on
+    # the same repository) for the whole run: a pin registered while GC
+    # is in progress is either fully visible to this run or validated
+    # against the object store state left behind by it.
+    with gc_lock_for_object_store(repo.object_store):
+        stats = GCStats()
 
-    object_store = repo.object_store
-    refs_container = repo.refs
+        object_store = repo.object_store
+        refs_container = repo.refs
 
-    # Count initial state
-    stats.packs_before = len(list(object_store.packs))
-    stats.loose_objects_before = object_store.count_loose_objects()
+        # Count initial state
+        stats.packs_before = len(list(object_store.packs))
+        stats.loose_objects_before = object_store.count_loose_objects()
 
-    # Find unreachable objects to exclude from repacking
-    unreachable_to_prune = set()
-    if prune:
-        if progress:
-            progress("Finding unreachable objects")
-        unreachable = find_unreachable_objects(
-            object_store, refs_container, progress=progress
-        )
+        # Find unreachable objects to exclude from repacking
+        unreachable_to_prune = set()
+        if prune:
+            if progress:
+                progress("Finding unreachable objects")
+            unreachable = find_unreachable_objects(
+                object_store, refs_container, progress=progress
+            )
 
-        # Apply grace period check
-        for sha in unreachable:
-            try:
-                if grace_period is not None:
-                    try:
-                        mtime = object_store.get_object_mtime(sha)
-                        age = time.time() - mtime
-                        if age < grace_period:
-                            if progress:
-                                progress(
-                                    f"Keeping {sha.decode('ascii', 'replace')} (age: {age:.0f}s < grace period: {grace_period}s)"
-                                )
-                            continue
-                    except KeyError:
-                        # Object not found, skip it
-                        continue
-
-                unreachable_to_prune.add(sha)
-                obj = object_store[sha]
-                stats.bytes_freed += len(obj.as_raw_string())
-            except KeyError:
-                pass
-
-        stats.pruned_objects = unreachable_to_prune
-
-    # Pack refs
-    if progress:
-        progress("Packing references")
-    if not dry_run:
-        repo.refs.pack_refs()
-
-    # Delete loose unreachable objects
-    if prune and not dry_run:
-        for sha in unreachable_to_prune:
-            if object_store.contains_loose(sha):
+            # Apply grace period check
+            for sha in unreachable:
                 try:
-                    object_store.delete_loose_object(sha)
-                except OSError:
+                    if grace_period is not None:
+                        try:
+                            mtime = object_store.get_object_mtime(sha)
+                            age = time.time() - mtime
+                            if age < grace_period:
+                                if progress:
+                                    progress(
+                                        f"Keeping {sha.decode('ascii', 'replace')} (age: {age:.0f}s < grace period: {grace_period}s)"
+                                    )
+                                continue
+                        except KeyError:
+                            # Object not found, skip it
+                            continue
+
+                    unreachable_to_prune.add(sha)
+                    obj = object_store[sha]
+                    stats.bytes_freed += len(obj.as_raw_string())
+                except KeyError:
                     pass
 
-    # Repack everything, excluding unreachable objects
-    # This handles both loose object packing and pack consolidation
-    if progress:
-        progress("Repacking repository")
-    if not dry_run:
-        if prune and unreachable_to_prune:
-            # Repack excluding unreachable objects
-            object_store.repack(exclude=unreachable_to_prune, progress=progress)
-        else:
-            # Normal repack
-            object_store.repack(progress=progress)
+            stats.pruned_objects = unreachable_to_prune
 
-    # Prune orphaned temporary files
-    if progress:
-        progress("Pruning temporary files")
-    if not dry_run:
-        object_store.prune(grace_period=grace_period)
+        # Pack refs
+        if progress:
+            progress("Packing references")
+        if not dry_run:
+            repo.refs.pack_refs()
 
-    # Count final state
-    stats.packs_after = len(list(object_store.packs))
-    stats.loose_objects_after = object_store.count_loose_objects()
+        # Delete loose unreachable objects
+        if prune and not dry_run:
+            for sha in unreachable_to_prune:
+                if object_store.contains_loose(sha):
+                    try:
+                        object_store.delete_loose_object(sha)
+                    except OSError:
+                        pass
 
-    return stats
+        # Repack everything, excluding unreachable objects
+        # This handles both loose object packing and pack consolidation
+        if progress:
+            progress("Repacking repository")
+        if not dry_run:
+            if prune and unreachable_to_prune:
+                # Repack excluding unreachable objects
+                object_store.repack(exclude=unreachable_to_prune, progress=progress)
+            else:
+                # Normal repack
+                object_store.repack(progress=progress)
+
+        # Prune orphaned temporary files
+        if progress:
+            progress("Pruning temporary files")
+        if not dry_run:
+            object_store.prune(grace_period=grace_period)
+
+        # Count final state
+        stats.packs_after = len(list(object_store.packs))
+        stats.loose_objects_after = object_store.count_loose_objects()
+
+        return stats
 
 
 def should_run_gc(repo: "BaseRepo", config: Optional["Config"] = None) -> bool:
